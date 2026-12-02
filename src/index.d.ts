@@ -148,6 +148,11 @@ export interface DiceBoxOptions {
   onRemoveDiceComplete?: (results: DieResult[]) => void
 }
 
+export interface RollOptions {
+  /** Place settled dice on the table immediately without animating the throw. */
+  instant?: boolean
+}
+
 export class DiceBox {
   /**
    * @param container CSS selector of the element that holds the canvas. Browser only.
@@ -163,7 +168,7 @@ export class DiceBox {
   updateConfig(options?: DiceBoxOptions): Promise<void>
 
   /** Rolls dice notation. "2d20@7,20" lands on the supplied values. */
-  roll(notation: string): Promise<RollResult>
+  roll(notation: string, options?: RollOptions): Promise<RollResult>
   reroll(diceIds: number[]): Promise<DieResult[]>
   add(notation: string): Promise<DieResult[]>
   remove(diceIds: number[]): Promise<DieResult[]>

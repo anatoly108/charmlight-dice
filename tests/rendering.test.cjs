@@ -434,7 +434,10 @@ test('rim light sits low and opposite the main light, casts no shadow and is off
   assert.equal(box.scene.children.filter(child => child === rim).length, 1);
 
   box.setLightDirection({ azimuth: 0, elevation: 90 });
+  assert.equal(box.light_rim, rim, 'setLightDirection reuses the rim light in place');
   assert.ok(box.light_rim.position.z > 0, 'a light straight above still gets a rim');
+  assert.equal(box.scene.children.filter(child => child.isDirectionalLight).length, box.lights.length + 1);
+  await box.updateConfig({ rim_intensity: 0.25 });
   assert.equal(box.scene.children.includes(rim), false, 'the replaced rim light must leave the scene');
   await box.updateConfig({ rim_intensity: 0 });
   assert.equal(box.light_rim, null);
@@ -630,4 +633,54 @@ test('roll speed plays the same throw faster without changing its result', async
   assert.equal(normal.value, 17);
   assert.equal(fast.value, 17, 'a faster throw must land on the supplied value');
   assert.ok(fast.count < normal.count * 0.5, `speed 3 should need far fewer frames: ${normal.count} -> ${fast.count}`);
+});
+
+test('setLightDirection updates lights, shadow cameras, rim light and reflections in place', () => {
+  let renders = 0;
+  const box = new DiceBox('#dice', {
+    light_direction: { azimuth: 90, elevation: 30 },
+    rim_intensity: 0.4,
+    shadow_quality: 'high',
+  });
+  box.renderer = { setSize() {}, render() { renders++; }, shadowMap: {} };
+  box.scene.environment = new THREE.Texture();
+  box.setDimensions(new THREE.Vector2(900, 600));
+
+  const initialLights = [...box.lights];
+  const initialRim = box.light_rim;
+  let disposed = false;
+  for (const light of [...initialLights, initialRim]) {
+    light.addEventListener('dispose', () => { disposed = true; });
+  }
+
+  const rendersBeforeSweep = renders;
+  box.setLightDirection({ azimuth: 210, elevation: 45 });
+  assert.equal(disposed, false, 'in-place sweep must not dispose lights or shadow maps');
+  assert.equal(box.lights.length, initialLights.length);
+  initialLights.forEach((light, index) => assert.equal(box.lights[index], light));
+  assert.equal(box.light_rim, initialRim);
+  assert.equal(renders, rendersBeforeSweep + 1);
+
+  const dir = towardsLight(box);
+  assert.ok(dir.x < 0 && dir.y < 0, `azimuth 210 should light from bottom-left: ${JSON.stringify(dir)}`);
+  for (const light of box.lights) {
+    light.updateMatrixWorld();
+    light.target.updateMatrixWorld();
+    light.shadow.updateMatrices(light);
+    for (const x of [-900, 900]) for (const y of [-600, 600]) for (const z of [0, 300]) {
+      const point = new THREE.Vector3(x, y, z).applyMatrix4(light.shadow.camera.matrixWorldInverse)
+        .applyMatrix4(light.shadow.camera.projectionMatrix);
+      assert.ok(Math.abs(point.x) <= 1 && Math.abs(point.y) <= 1 && Math.abs(point.z) <= 1,
+        `table corner ${x},${y},${z} must stay inside updated shadow frustum`);
+    }
+  }
+  const actualTurn = THREE.MathUtils.euclideanModulo(THREE.MathUtils.radToDeg(box.scene.environmentRotation.y), 360);
+  const expectedTurn = THREE.MathUtils.euclideanModulo(160 - 210, 360);
+  assert.ok(Math.abs(actualTurn - expectedTurn) < 1e-6);
+
+  box.rolling = true;
+  const rendersWhileRolling = renders;
+  box.setLightDirection({ azimuth: 45, elevation: 55 });
+  assert.equal(renders, rendersWhileRolling, 'must not trigger an extra render while a roll animation is already rendering');
+  assert.ok(towardsLight(box).x > 0 && towardsLight(box).y > 0);
 });

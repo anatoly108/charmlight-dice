@@ -248,9 +248,14 @@ class DiceBox {
 
 	// Aim the key light without awaiting updateConfig(), e.g. while dragging.
 	setLightDirection(direction) {
+		if (this.destroyed) return;
 		this.light_direction = direction;
-		this.setupLighting();
-		if (this.renderer && this.camera) this.render();
+		if (this.canUpdateLightDirectionInPlace()) {
+			this.positionLights();
+		} else {
+			this.setupLighting();
+		}
+		if (this.renderer && this.camera && !this.rolling) this.render();
 	}
 
 	// Unit vector from the table towards the key light.
@@ -280,6 +285,95 @@ class DiceBox {
 		return small ? SHADOW_QUALITY.medium : SHADOW_QUALITY.high;
 	}
 
+	canUpdateLightDirectionInPlace() {
+		const width = this.display.containerWidth, height = this.display.containerHeight;
+		if (!(width > 0) || !(height > 0)) return false;
+		const quality = this.getShadowQuality();
+		const softness = Math.max(0, Number(this.shadow_softness) || 0);
+		const count = softness > 0 ? quality.lights : 1;
+		const hasRim = Math.max(0, Number(this.rim_intensity) || 0) > 0;
+		return (
+			this.lights.length === count &&
+			this.lights[0]?.shadow?.mapSize?.x === quality.mapSize &&
+			hasRim === Boolean(this.light_rim)
+		);
+	}
+
+	positionLights() {
+		const width = this.display.containerWidth, height = this.display.containerHeight;
+		const maxwidth = Math.max(width, height);
+		const direction = this.getLightDirection();
+		const quality = this.getShadowQuality();
+		const softness = Math.max(0, Number(this.shadow_softness) || 0);
+		const spread = Math.tan(THREE.MathUtils.degToRad(SOFTBOX_ANGLE)) * softness;
+		const count = this.lights.length;
+
+		// Two axes across the face of the softbox.
+		const across = new THREE.Vector3(0, 0, 1).cross(direction);
+		if (across.lengthSq() < 1e-8) across.set(1, 0, 0);
+		across.normalize();
+		const along = new THREE.Vector3().crossVectors(direction, across);
+
+		// Everything that can cast or catch a shadow: the table plus thrown dice.
+		const reach = maxwidth * 0.6;
+		const corners = [];
+		for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [0, reach]) {
+			corners.push(new THREE.Vector3(x * width * 1.1, y * height * 1.1, z));
+		}
+
+		const view = new THREE.Matrix4(), corner = new THREE.Vector3();
+		const origin = new THREE.Vector3();
+		for (let i = 0; i < count; i++) {
+			const light = this.lights[i];
+			const offset = softboxSample(i, count);
+			light.position.copy(direction)
+				.addScaledVector(across, offset.x * spread)
+				.addScaledVector(along, offset.y * spread)
+				.normalize().multiplyScalar(maxwidth * 4);
+			light.target.position.set(0, 0, 0);
+
+			// Fit the shadow map tightly around the board as this light sees it.
+			const camera = light.shadow.camera;
+			view.lookAt(light.position, origin, camera.up).setPosition(light.position).invert();
+			const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+			for (const point of corners) {
+				corner.copy(point).applyMatrix4(view);
+				min.min(corner);
+				max.max(corner);
+			}
+			camera.left = min.x; camera.right = max.x;
+			camera.bottom = min.y; camera.top = max.y;
+			camera.near = Math.max(1, -max.z - maxwidth * 0.1);
+			camera.far = -min.z + maxwidth * 0.1;
+			camera.updateProjectionMatrix();
+
+			const texel = Math.max(max.x - min.x, max.y - min.y) / quality.mapSize;
+			// Blur each shadow just enough to blend it into its neighbours.
+			const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
+			light.shadow.radius = Math.max(1, blur / texel);
+			light.shadow.normalBias = texel * 1.5;
+		}
+
+		if (this.light_rim) {
+			const flat = Math.hypot(direction.x, direction.y);
+			const away = flat > 1e-6 ? { x: -direction.x / flat, y: -direction.y / flat } : { x: 0, y: -1 };
+			this.light_rim.position.set(away.x * Math.cos(RIM_ELEVATION), away.y * Math.cos(RIM_ELEVATION), Math.sin(RIM_ELEVATION)).multiplyScalar(maxwidth * 4);
+			this.light_rim.target.position.set(0, 0, 0);
+		}
+
+		// RoomEnvironment is Y-up; the dice board is Z-up. Turn the room so its
+		// brightest side sits where the main light is: reflections then come from
+		// the same side as the light that casts the shadows.
+		const flatLength = Math.hypot(direction.x, direction.y);
+		const turn = this.reflections_follow_light !== false && flatLength > 1e-6
+			? ENVIRONMENT_BRIGHT_AZIMUTH - Math.atan2(direction.x, direction.y) : 0;
+		this.scene.environmentRotation.set(Math.PI / 2, turn, 0);
+		this.DiceFactory.setEnvironment(this.scene.environment, this.scene.environmentRotation, this.light_intensity);
+		for (const dicemesh of this.diceList) {
+			for (const material of [].concat(dicemesh.material)) this.DiceFactory.applyEnvironment(material);
+		}
+	}
+
 	// Builds the key light as a small cluster of directional lights spread over
 	// the face of an imaginary softbox. Their shadows overlap where a die touches
 	// the table and fan out with height, like the shadow of an actual lamp:
@@ -298,62 +392,16 @@ class DiceBox {
 			this.light_rim = null;
 		}
 
-		const width = this.display.containerWidth, height = this.display.containerHeight;
-		const maxwidth = Math.max(width, height);
-		const direction = this.getLightDirection();
 		const quality = this.getShadowQuality();
 		const softness = Math.max(0, Number(this.shadow_softness) || 0);
-		const spread = Math.tan(THREE.MathUtils.degToRad(SOFTBOX_ANGLE)) * softness;
 		const count = softness > 0 ? quality.lights : 1;
 
-		// Two axes across the face of the softbox.
-		const across = new THREE.Vector3(0, 0, 1).cross(direction);
-		if (across.lengthSq() < 1e-8) across.set(1, 0, 0);
-		across.normalize();
-		const along = new THREE.Vector3().crossVectors(direction, across);
-
-		// Everything that can cast or catch a shadow: the table plus thrown dice.
-		const reach = maxwidth * 0.6;
-		const corners = [];
-		for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [0, reach]) {
-			corners.push(new THREE.Vector3(x * width * 1.1, y * height * 1.1, z));
-		}
-
-		const view = new THREE.Matrix4(), corner = new THREE.Vector3();
-		const origin = new THREE.Vector3();
 		this.lights = [];
 		for (let i = 0; i < count; i++) {
 			const light = new THREE.DirectionalLight(this.color_spotlight, this.light_intensity * Math.PI / count);
-			const offset = softboxSample(i, count);
-			light.position.copy(direction)
-				.addScaledVector(across, offset.x * spread)
-				.addScaledVector(along, offset.y * spread)
-				.normalize().multiplyScalar(maxwidth * 4);
-			light.target.position.set(0, 0, 0);
 			light.castShadow = this.shadows;
-
-			// Fit the shadow map tightly around the board as this light sees it.
-			const camera = light.shadow.camera;
-			view.lookAt(light.position, origin, camera.up).setPosition(light.position).invert();
-			const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
-			for (const point of corners) {
-				corner.copy(point).applyMatrix4(view);
-				min.min(corner);
-				max.max(corner);
-			}
-			camera.left = min.x; camera.right = max.x;
-			camera.bottom = min.y; camera.top = max.y;
-			camera.near = Math.max(1, -max.z - maxwidth * 0.1);
-			camera.far = -min.z + maxwidth * 0.1;
-			camera.updateProjectionMatrix();
-
 			light.shadow.mapSize.set(quality.mapSize, quality.mapSize);
-			const texel = Math.max(max.x - min.x, max.y - min.y) / quality.mapSize;
-			// Blur each shadow just enough to blend it into its neighbours.
-			const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
-			light.shadow.radius = Math.max(1, blur / texel);
 			light.shadow.bias = -0.0002;
-			light.shadow.normalBias = texel * 1.5;
 			this.scene.add(light.target);
 			this.scene.add(light);
 			this.lights.push(light);
@@ -368,24 +416,11 @@ class DiceBox {
 		const rim = Math.max(0, Number(this.rim_intensity) || 0);
 		if (rim > 0) {
 			this.light_rim = new THREE.DirectionalLight(this.rim_color ?? 0xdfe8ff, this.light_intensity * Math.PI * rim);
-			const flat = Math.hypot(direction.x, direction.y);
-			const away = flat > 1e-6 ? { x: -direction.x / flat, y: -direction.y / flat } : { x: 0, y: -1 };
-			this.light_rim.position.set(away.x * Math.cos(RIM_ELEVATION), away.y * Math.cos(RIM_ELEVATION), Math.sin(RIM_ELEVATION)).multiplyScalar(maxwidth * 4);
-			this.light_rim.target.position.set(0, 0, 0);
 			this.scene.add(this.light_rim.target);
 			this.scene.add(this.light_rim);
 		}
-		// RoomEnvironment is Y-up; the dice board is Z-up. Turn the room so its
-		// brightest side sits where the main light is: reflections then come from
-		// the same side as the light that casts the shadows.
-		const flatLength = Math.hypot(direction.x, direction.y);
-		const turn = this.reflections_follow_light !== false && flatLength > 1e-6
-			? ENVIRONMENT_BRIGHT_AZIMUTH - Math.atan2(direction.x, direction.y) : 0;
-		this.scene.environmentRotation.set(Math.PI / 2, turn, 0);
-		this.DiceFactory.setEnvironment(this.scene.environment, this.scene.environmentRotation, this.light_intensity);
-		for (const dicemesh of this.diceList) {
-			for (const material of [].concat(dicemesh.material)) this.DiceFactory.applyEnvironment(material);
-		}
+
+		this.positionLights();
 
 		if (this.desk) {
 			this.desk.material.color.set(this.shadow_color);
@@ -871,7 +906,7 @@ class DiceBox {
 			const ratioChanged = this.renderer.getPixelRatio() !== pixelRatio;
 			if (ratioChanged) this.renderer.setPixelRatio(pixelRatio);
 			const needResize = ratioChanged || canvas.width !== Math.floor(width * pixelRatio) || canvas.height !== Math.floor(height * pixelRatio);
-			if (needResize) {
+			if (width > 0 && height > 0 && needResize) {
 				this.setDimensions(new THREE.Vector2(this.container.clientWidth, this.container.clientHeight))
 			}
 			return needResize;
@@ -1456,7 +1491,7 @@ class DiceBox {
 		return result
 	}
 
-	async roll(notationSting){
+	async roll(notationSting, options = {}){
 		this.notationVectors = this.startClickThrow(notationSting)
 		if(this.notationVectors){
 			// const DL = this.diceList
@@ -1473,7 +1508,7 @@ class DiceBox {
 					document.dispatchEvent(event)
 	
 					resolve(results)
-				})
+				}, options)
 			})
 		}
 	}
@@ -1597,7 +1632,7 @@ class DiceBox {
 		})
 	}
 
-	rollDice(callback){
+	rollDice(callback, { instant = false } = {}){
 
 		if (this.notationVectors.error) {
 			callback.call(this);
@@ -1613,6 +1648,33 @@ class DiceBox {
 		this.simulateThrow();
 		this.steps = 0;
 		this.iteration = 0;
+
+		if (instant) {
+			for (let i = 0, len = this.diceList.length; i < len; ++i) {
+				const dicemesh = this.diceList[i];
+				if (!dicemesh || !dicemesh.body) continue;
+				dicemesh.position.copy(dicemesh.body.position);
+				dicemesh.quaternion.copy(dicemesh.body.quaternion);
+			}
+
+			if (this.notationVectors.result && this.notationVectors.result.length > 0) {
+				for (let i = 0; i < this.notationVectors.result.length; i++) {
+					const dicemesh = this.diceList[i];
+					if (!dicemesh) continue;
+					if (dicemesh.getLastValue().value == this.notationVectors.result[i]) continue;
+					this.swapDiceFace(dicemesh, this.notationVectors.result[i]);
+					dicemesh.result = [];
+					dicemesh.storeRolledValue('forced');
+				}
+			}
+
+			this.rolling = false;
+			this.running = false;
+			this.animstate = 'afterthrow';
+			if (this.renderer && this.camera) this.render();
+			callback.call(this, this.notationVectors);
+			return;
+		}
 
 		for (let i=0, len=this.diceList.length; i < len; ++i) {
 			if (!this.diceList[i]) continue;

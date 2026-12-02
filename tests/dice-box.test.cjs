@@ -220,3 +220,47 @@ test('simulation iteration limits count physics steps during delayed frames', as
   assert.deepEqual(result.sets[0].rolls.map(die => die.value), [1, 7, 13, 20]);
   assert.deepEqual(table.box.diceList.map(die => die.getFaceValue().value), [1, 7, 13, 20]);
 });
+
+test('roll with instant: true places settled dice immediately with natural or forced faces', async t => {
+  const table = createTable(t);
+  const { box } = table;
+  let renders = 0;
+  box.renderer = { render() { renders++; } };
+
+  const events = [];
+  const callbacks = [];
+  box.onRollComplete = result => callbacks.push(result);
+  const listener = event => events.push(event.detail);
+  document.addEventListener('rollComplete', listener);
+  t.after(() => document.removeEventListener('rollComplete', listener));
+
+  const natural = await box.roll('3d20', { instant: true });
+  assert.equal(box.rolling, false);
+  assert.equal(box.running, false);
+  assert.equal(box.animstate, 'afterthrow');
+  assert.equal(box.diceList.length, 3);
+  assert.equal(natural.sets[0].rolls.length, 3);
+  assert.equal(renders, 1);
+  assert.equal(callbacks.length, 1);
+  assert.equal(events.length, 1);
+  for (const die of box.diceList) {
+    assert.ok(die.position.distanceTo(die.body.position) < 1e-6);
+    assert.ok(Math.abs(die.quaternion.x - die.body.quaternion.x) < 1e-6);
+    assert.ok(Math.abs(die.quaternion.y - die.body.quaternion.y) < 1e-6);
+    assert.ok(Math.abs(die.quaternion.z - die.body.quaternion.z) < 1e-6);
+    assert.ok(Math.abs(die.quaternion.w - die.body.quaternion.w) < 1e-6);
+    assert.equal(die.body.type, 4, 'resting die body must be KINEMATIC');
+  }
+
+  const forced = await box.roll('2d20@20,1', { instant: true });
+  assert.deepEqual(forced.sets[0].rolls.map(die => die.value), [20, 1]);
+  assert.deepEqual(box.getDiceResults().sets[0].rolls.map(die => die.value), [20, 1]);
+  assert.equal(box.getDiceResults().total, 21);
+  assert.deepEqual(box.diceList.map(die => die.getFaceValue().value), [20, 1]);
+
+  const added = box.add('2d20@7,13');
+  assert.ok(table.settle() > 1);
+  const addedResult = await added;
+  assert.deepEqual(addedResult.map(die => die.value), [7, 13]);
+  assert.deepEqual(box.diceList.map(die => die.getFaceValue().value), [20, 1, 7, 13]);
+});
