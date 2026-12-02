@@ -153,6 +153,18 @@ export interface RollOptions {
   instant?: boolean
 }
 
+export interface DicePlacement {
+  type: string
+  /** Horizontal table fraction (-0.9 to 0.9 of containerWidth). */
+  x: number
+  /** Vertical table fraction (-0.9 to 0.9 of containerHeight). */
+  y: number
+  /** Top face value to orient upward. */
+  value?: number
+  /** Clockwise in-plane rotation in degrees. */
+  rotation?: number
+}
+
 export class DiceBox {
   /**
    * @param container CSS selector of the element that holds the canvas. Browser only.
@@ -167,6 +179,8 @@ export class DiceBox {
   /** Changes any option at runtime. Light and shadow options apply at once. */
   updateConfig(options?: DiceBoxOptions): Promise<void>
 
+  /** Places settled dice deterministically on the table without physics simulation. */
+  place(placements: DicePlacement[]): DieResult[]
   /** Rolls dice notation. "2d20@7,20" lands on the supplied values. */
   roll(notation: string, options?: RollOptions): Promise<RollResult>
   reroll(diceIds: number[]): Promise<DieResult[]>

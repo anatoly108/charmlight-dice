@@ -2,8 +2,8 @@ const assert = require('node:assert/strict');
 const { before, test } = require('node:test');
 const { loadDice } = require('./helpers/load-dice.cjs');
 
-let DiceBox;
-before(async () => { ({ DiceBox } = await loadDice()); });
+let DiceBox, THREE;
+before(async () => { ({ DiceBox, THREE } = await loadDice()); });
 
 // Only the browser output boundaries are replaced. Dice meshes, geometry,
 // face selection, notation, physics, animation, events and promises stay real.
@@ -263,4 +263,46 @@ test('roll with instant: true places settled dice immediately with natural or fo
   const addedResult = await added;
   assert.deepEqual(addedResult.map(die => die.value), [7, 13]);
   assert.deepEqual(box.diceList.map(die => die.getFaceValue().value), [20, 1, 7, 13]);
+});
+
+test('place positions settled dice deterministically on z=0 with requested faces upright', t => {
+  const { box } = createTable(t);
+  let renders = 0;
+  box.renderer = { render() { renders++; } };
+
+  const placements = [
+    { type: 'd20', x: -0.34, y: 0.12, value: 14, rotation: -16 },
+    { type: 'd20', x: 0.02, y: -0.18, value: 20, rotation: 7 },
+    { type: 'd20', x: 0.36, y: 0.16, value: 7, rotation: 20 },
+  ];
+
+  const placed = box.place(placements);
+  assert.equal(box.rolling, false);
+  assert.equal(box.running, false);
+  assert.equal(box.animstate, 'afterthrow');
+  assert.equal(box.diceList.length, 3);
+  assert.equal(renders, 1);
+  assert.deepEqual(placed.map(die => die.value), [14, 20, 7]);
+  assert.deepEqual(box.diceList.map(die => die.getFaceValue().value), [14, 20, 7]);
+  assert.equal(box.getDiceResults().total, 41);
+
+  const vertex = new THREE.Vector3();
+  for (let i = 0; i < placements.length; i++) {
+    const spec = placements[i];
+    const die = box.diceList[i];
+    assert.ok(Math.abs(die.position.x - spec.x * box.display.containerWidth) < 1e-4);
+    assert.ok(Math.abs(die.position.y - spec.y * box.display.containerHeight) < 1e-4);
+    assert.equal(die.body.type, 4, 'placed die body must be KINEMATIC');
+
+    const posAttr = die.geometry.getAttribute('position');
+    let minWorldZ = Infinity;
+    for (let v = 0; v < posAttr.count; v++) {
+      vertex.fromBufferAttribute(posAttr, v).applyQuaternion(die.quaternion).add(die.position);
+      if (vertex.z < minWorldZ) minWorldZ = vertex.z;
+    }
+    assert.ok(Math.abs(minWorldZ) < 1e-3, `die ${i} minWorldZ=${minWorldZ} should rest on z=0`);
+  }
+
+  assert.deepEqual(box.place([]), []);
+  assert.equal(box.diceList.length, 0);
 });

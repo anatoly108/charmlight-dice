@@ -1491,6 +1491,194 @@ class DiceBox {
 		return result
 	}
 
+	// Place settled dice deterministically on the table without physics simulation.
+	place(placements = []) {
+		this.clearDice();
+		if (!Array.isArray(placements) || placements.length === 0) {
+			this.rolling = false;
+			this.running = false;
+			this.animstate = 'afterthrow';
+			if (this.renderer && this.camera) this.render();
+			return [];
+		}
+
+		const width = this.display.containerWidth || 1;
+		const height = this.display.containerHeight || 1;
+		const zUp = new THREE.Vector3(0, 0, 1);
+		const xAxis = new THREE.Vector3(1, 0, 0);
+		const placedVectors = [];
+		const sets = [];
+
+		for (const spec of placements) {
+			const type = spec?.type || 'd20';
+			const diceobj = this.DiceFactory.get(type);
+			const dicemesh = this.DiceFactory.create(type, this.colorData);
+			if (!diceobj || !dicemesh) continue;
+
+			const geom = dicemesh.geometry;
+			const targetUp = new THREE.Vector3(0, 0, diceobj.shape === 'd4' ? -1 : 1);
+			let targetMaterialIndex = null;
+
+			if (spec?.value !== undefined && spec?.value !== null) {
+				let desired = parseInt(spec.value, 10);
+				if (type === 'd10' && desired === 0) desired = 10;
+				if (type === 'd100' && desired === 0) desired = 100;
+				if (type === 'd100' && desired > 0 && desired < 10) desired *= 10;
+
+				if (diceobj.shape === 'd4') {
+					targetMaterialIndex = desired;
+				} else {
+					const valueIndex = diceobj.values.indexOf(desired);
+					if (valueIndex >= 0) {
+						const magic = diceobj.shape === 'd2' || diceobj.shape === 'd10' ? 1 : 2;
+						targetMaterialIndex = valueIndex + magic;
+					}
+				}
+			}
+
+			let faceGroup =
+				targetMaterialIndex !== null
+					? geom.groups.find((group) => group.materialIndex === targetMaterialIndex)
+					: null;
+			if (!faceGroup) {
+				faceGroup = geom.groups.find((group) => group.materialIndex > 0) || geom.groups[0];
+			}
+
+			const normalsAttr = geom.getAttribute('normal');
+			const posAttr = geom.getAttribute('position');
+			const uvAttr = geom.getAttribute('uv');
+
+			const qAlign = new THREE.Quaternion();
+			if (faceGroup && normalsAttr) {
+				const i0 = faceGroup.start;
+				const faceNormal = new THREE.Vector3(
+					normalsAttr.getX(i0),
+					normalsAttr.getY(i0),
+					normalsAttr.getZ(i0),
+				).normalize();
+				const dot = faceNormal.dot(targetUp);
+				if (dot < -1 + 1e-6) {
+					qAlign.setFromAxisAngle(xAxis, Math.PI);
+				} else if (dot < 1 - 1e-6) {
+					qAlign.setFromUnitVectors(faceNormal, targetUp);
+				}
+
+				if (uvAttr && posAttr && faceGroup.count >= 3) {
+					const p0 = new THREE.Vector3().fromBufferAttribute(posAttr, i0);
+					const p1 = new THREE.Vector3().fromBufferAttribute(posAttr, i0 + 1);
+					const p2 = new THREE.Vector3().fromBufferAttribute(posAttr, i0 + 2);
+					const e1 = p1.sub(p0);
+					const e2 = p2.sub(p0);
+					const du1 = uvAttr.getX(i0 + 1) - uvAttr.getX(i0);
+					const dv1 = uvAttr.getY(i0 + 1) - uvAttr.getY(i0);
+					const du2 = uvAttr.getX(i0 + 2) - uvAttr.getX(i0);
+					const dv2 = uvAttr.getY(i0 + 2) - uvAttr.getY(i0);
+					const det = du1 * dv2 - du2 * dv1;
+					if (Math.abs(det) > 1e-8) {
+						const bitangent = e2.multiplyScalar(du1).sub(e1.multiplyScalar(du2)).divideScalar(det);
+						const worldBitangent = bitangent.applyQuaternion(qAlign);
+						worldBitangent.z = 0;
+						if (worldBitangent.lengthSq() > 1e-8) {
+							const uprightAngle = Math.atan2(worldBitangent.x, worldBitangent.y);
+							const qUpright = new THREE.Quaternion().setFromAxisAngle(zUp, uprightAngle);
+							qAlign.premultiply(qUpright);
+						}
+					}
+				}
+			}
+
+			const qSpin = new THREE.Quaternion().setFromAxisAngle(
+				zUp,
+				-THREE.MathUtils.degToRad(Number(spec?.rotation) || 0),
+			);
+			const quat = qSpin.multiply(qAlign);
+
+			let minZ = Infinity;
+			if (posAttr) {
+				const vertex = new THREE.Vector3();
+				for (let i = 0; i < posAttr.count; i++) {
+					vertex.fromBufferAttribute(posAttr, i).applyQuaternion(quat);
+					if (vertex.z < minZ) minZ = vertex.z;
+				}
+			}
+			const posZ = Number.isFinite(minZ) ? -minZ : 0;
+			const posX = THREE.MathUtils.clamp(Number(spec?.x) || 0, -0.9, 0.9) * width;
+			const posY = THREE.MathUtils.clamp(Number(spec?.y) || 0, -0.9, 0.9) * height;
+
+			const notationEntry = {
+				index: this.dieIndex++,
+				type: diceobj.type,
+				op: '',
+				sid: 0,
+				gid: 0,
+				glvl: 0,
+				func: '',
+				args: '',
+			};
+			dicemesh.notation = notationEntry;
+			dicemesh.result = [];
+			dicemesh.stopped = 0;
+			dicemesh.resultReason = 'placed';
+			dicemesh.castShadow = this.shadows;
+			dicemesh.receiveShadow = this.shadows;
+
+			const body = new CANNON.Body({
+				allowSleep: true,
+				mass: dicemesh.mass,
+				shape: geom.cannon_shape,
+				material: this.dice_body_material,
+			});
+			body.type = CANNON.Body.KINEMATIC;
+			body.position.set(posX, posY, posZ);
+			body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
+			body.diceShape = dicemesh.shape;
+			body.sleep();
+			this.world.addBody(body);
+
+			dicemesh.body = body;
+			dicemesh.position.set(posX, posY, posZ);
+			dicemesh.quaternion.copy(quat);
+			dicemesh.storeRolledValue('placed');
+
+			this.scene.add(dicemesh);
+			this.addContactShadow(dicemesh);
+			this.diceList.push(dicemesh);
+			placedVectors.push(notationEntry);
+
+			const prevSet = sets[sets.length - 1];
+			if (prevSet && prevSet.type === diceobj.type) {
+				prevSet.num += 1;
+			} else {
+				sets.push({
+					num: 1,
+					type: diceobj.type,
+					op: '',
+					sid: sets.length,
+					gid: 0,
+					glvl: 0,
+					func: '',
+					args: '',
+				});
+			}
+		}
+
+		this.notationVectors = {
+			notation: sets.map((set) => `${set.num}${set.type}`).join('+'),
+			op: '',
+			constant: 0,
+			set: sets,
+			totalDice: placedVectors.length,
+			vectors: placedVectors,
+		};
+
+		this.rolling = false;
+		this.running = false;
+		this.animstate = 'afterthrow';
+		if (this.renderer && this.camera) this.render();
+
+		return this.diceList.map((_, id) => this.getDiceResults(id));
+	}
+
 	async roll(notationSting, options = {}){
 		this.notationVectors = this.startClickThrow(notationSting)
 		if(this.notationVectors){
