@@ -684,3 +684,56 @@ test('setLightDirection updates lights, shadow cameras, rim light and reflection
   assert.equal(renders, rendersWhileRolling, 'must not trigger an extra render while a roll animation is already rendering');
   assert.ok(towardsLight(box).x > 0 && towardsLight(box).y > 0);
 });
+
+test('setLightPosition builds a SpotLight softbox cluster, updates in place, and switches back cleanly', () => {
+  let renders = 0;
+  const box = new DiceBox('#dice', {
+    light_position: { x: 0.4, y: -0.2 },
+    rim_intensity: 0.3,
+    shadow_quality: 'high',
+  });
+  box.renderer = { setSize() {}, render() { renders++; }, shadowMap: {} };
+  box.scene.environment = new THREE.Texture();
+  box.setDimensions(new THREE.Vector2(900, 600));
+
+  const initialLights = [...box.lights];
+  const initialRim = box.light_rim;
+  assert.equal(box.isPositionalLight(), true);
+  assert.ok(initialLights.length > 1);
+  for (const light of initialLights) {
+    assert.equal(light.isSpotLight, true);
+    assert.equal(light.decay, 0);
+    assert.equal(light.distance, 0);
+  }
+  const initialAvgX = initialLights.reduce((sum, light) => sum + light.position.x, 0) / initialLights.length;
+  const initialAvgY = initialLights.reduce((sum, light) => sum + light.position.y, 0) / initialLights.length;
+  assert.ok(Math.abs(initialAvgX - 360) < 25, `expected lamp near x=360, got ${initialAvgX}`);
+  assert.ok(Math.abs(initialAvgY - (-120)) < 25, `expected lamp near y=-120, got ${initialAvgY}`);
+
+  let disposed = 0;
+  for (const light of [...initialLights, initialRim]) {
+    light.addEventListener('dispose', () => { disposed++; });
+  }
+
+  const rendersBeforeMove = renders;
+  box.setLightPosition({ x: -0.5, y: 0.3 });
+  assert.equal(disposed, 0, 'in-place setLightPosition must not dispose lights');
+  initialLights.forEach((light, index) => assert.equal(box.lights[index], light));
+  assert.equal(box.light_rim, initialRim);
+  assert.equal(renders, rendersBeforeMove + 1);
+
+  const movedAvgX = box.lights.reduce((sum, light) => sum + light.position.x, 0) / box.lights.length;
+  const movedAvgY = box.lights.reduce((sum, light) => sum + light.position.y, 0) / box.lights.length;
+  assert.ok(Math.abs(movedAvgX - (-450)) < 25, `expected lamp near x=-450, got ${movedAvgX}`);
+  assert.ok(Math.abs(movedAvgY - 180) < 25, `expected lamp near y=180, got ${movedAvgY}`);
+  for (const light of box.lights) {
+    assert.ok(light.shadow.camera.near >= 40 && light.shadow.camera.far > light.shadow.camera.near);
+    assert.ok(light.angle >= 0.35 && light.angle <= THREE.MathUtils.degToRad(80) + 1e-6);
+  }
+
+  box.setLightDirection({ azimuth: 90, elevation: 40 });
+  assert.equal(box.isPositionalLight(), false);
+  assert.equal(box.light_position, null);
+  assert.equal(box.lights[0].isDirectionalLight, true);
+  assert.ok(disposed > 0, 'switching from SpotLight to DirectionalLight must dispose replaced lights');
+});

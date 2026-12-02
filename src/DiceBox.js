@@ -29,6 +29,8 @@ const defaultConfig = {
 	// (clockwise); elevation 90 = straight above. Also accepts a {x, y, z} vector
 	// pointing from the table towards the light.
 	light_direction: { azimuth: 315, elevation: 58 },
+	// Optional local 3D spotlight target position in normalized table coordinates ({x, y, z?}).
+	light_position: null,
 	shadow_opacity: 0.5,
 	shadow_color: 0x000000,
 	shadow_softness: 1, // size of the light source: 0 = hard edges, 2 = very soft
@@ -62,7 +64,7 @@ const SHADOW_QUALITY = {
 	medium: { lights: 3, mapSize: 1024 },
 	high: { lights: 5, mapSize: 2048 },
 }
-const LIGHT_KEYS = ['light_direction', 'light_intensity', 'color_spotlight', 'shadow_opacity', 'shadow_color', 'shadow_softness', 'shadow_quality', 'fill_intensity', 'fill_color', 'rim_intensity', 'rim_color', 'reflections_follow_light']
+const LIGHT_KEYS = ['light_direction', 'light_position', 'light_intensity', 'color_spotlight', 'shadow_opacity', 'shadow_color', 'shadow_softness', 'shadow_quality', 'fill_intensity', 'fill_color', 'rim_intensity', 'rim_color', 'reflections_follow_light']
 const MIN_LIGHT_ELEVATION = THREE.MathUtils.degToRad(15)
 const RIM_ELEVATION = THREE.MathUtils.degToRad(25)
 // Compass direction of the brightest side of the unturned studio room, measured
@@ -108,8 +110,9 @@ function makeTableShadowMaterial() {
 			float getShadowMask() {
 				float shadow = 1.0;
 				#ifdef USE_SHADOWMAP
-				#if NUM_DIR_LIGHT_SHADOWS > 0
+				#if ( NUM_DIR_LIGHT_SHADOWS + NUM_SPOT_LIGHT_SHADOWS ) > 0
 				float lit = 0.0;
+				#if NUM_DIR_LIGHT_SHADOWS > 0
 				DirectionalLightShadow directionalLight;
 				#pragma unroll_loop_start
 				for ( int i = 0; i < NUM_DIR_LIGHT_SHADOWS; i ++ ) {
@@ -117,7 +120,17 @@ function makeTableShadowMaterial() {
 					lit += receiveShadow ? getShadow( directionalShadowMap[ i ], directionalLight.shadowMapSize, directionalLight.shadowIntensity, directionalLight.shadowBias, directionalLight.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;
 				}
 				#pragma unroll_loop_end
-				shadow = lit / float( NUM_DIR_LIGHT_SHADOWS );
+				#endif
+				#if NUM_SPOT_LIGHT_SHADOWS > 0
+				SpotLightShadow spotLight;
+				#pragma unroll_loop_start
+				for ( int i = 0; i < NUM_SPOT_LIGHT_SHADOWS; i ++ ) {
+					spotLight = spotLightShadows[ i ];
+					lit += receiveShadow ? getShadow( spotShadowMap[ i ], spotLight.shadowMapSize, spotLight.shadowIntensity, spotLight.shadowBias, spotLight.shadowRadius, vSpotLightCoord[ i ] ) : 1.0;
+				}
+				#pragma unroll_loop_end
+				#endif
+				shadow = lit / float( NUM_DIR_LIGHT_SHADOWS + NUM_SPOT_LIGHT_SHADOWS );
 				#endif
 				#endif
 				return shadow;
@@ -250,12 +263,50 @@ class DiceBox {
 	setLightDirection(direction) {
 		if (this.destroyed) return;
 		this.light_direction = direction;
+		this.light_position = null;
 		if (this.canUpdateLightDirectionInPlace()) {
 			this.positionLights();
 		} else {
 			this.setupLighting();
 		}
 		if (this.renderer && this.camera && !this.rolling) this.render();
+	}
+
+	// Place a local 3D key light over the table in normalized container coordinates ({x, y, z?}).
+	setLightPosition(position) {
+		if (this.destroyed) return;
+		this.light_position = position || null;
+		if (this.canUpdateLightDirectionInPlace()) {
+			this.positionLights();
+		} else {
+			this.setupLighting();
+		}
+		if (this.renderer && this.camera && !this.rolling) this.render();
+	}
+
+	isPositionalLight() {
+		return Boolean(this.light_position && typeof this.light_position === 'object');
+	}
+
+	getLightPosition() {
+		const width = this.display.containerWidth || 1;
+		const height = this.display.containerHeight || 1;
+		const maxwidth = Math.max(width, height);
+		const spec = this.light_position || {};
+		let posX = (Number(spec.x) || 0) * width;
+		let posY = (Number(spec.y) || 0) * height;
+		const radius = Math.hypot(posX, posY);
+		const maxRadius = maxwidth * 2.2;
+		if (radius > maxRadius && radius > 1e-6) {
+			const clampScale = maxRadius / radius;
+			posX *= clampScale;
+			posY *= clampScale;
+		}
+		const baseZ = spec.z !== undefined && Number.isFinite(Number(spec.z))
+			? Math.max(240, Number(spec.z) * maxwidth)
+			: Math.max(460, maxwidth * 0.62);
+		const lampZ = Math.max(baseZ, Math.hypot(posX, posY) * Math.tan(MIN_LIGHT_ELEVATION));
+		return new THREE.Vector3(posX, posY, lampZ);
 	}
 
 	// Unit vector from the table towards the key light.
@@ -295,6 +346,7 @@ class DiceBox {
 		return (
 			this.lights.length === count &&
 			this.lights[0]?.shadow?.mapSize?.x === quality.mapSize &&
+			this.isPositionalLight() === Boolean(this.lights[0]?.isSpotLight) &&
 			hasRim === Boolean(this.light_rim)
 		);
 	}
@@ -302,17 +354,13 @@ class DiceBox {
 	positionLights() {
 		const width = this.display.containerWidth, height = this.display.containerHeight;
 		const maxwidth = Math.max(width, height);
-		const direction = this.getLightDirection();
+		const positional = this.isPositionalLight();
+		const lampCenter = positional ? this.getLightPosition() : null;
+		const direction = positional ? lampCenter.clone().normalize() : this.getLightDirection();
 		const quality = this.getShadowQuality();
 		const softness = Math.max(0, Number(this.shadow_softness) || 0);
 		const spread = Math.tan(THREE.MathUtils.degToRad(SOFTBOX_ANGLE)) * softness;
 		const count = this.lights.length;
-
-		// Two axes across the face of the softbox.
-		const across = new THREE.Vector3(0, 0, 1).cross(direction);
-		if (across.lengthSq() < 1e-8) across.set(1, 0, 0);
-		across.normalize();
-		const along = new THREE.Vector3().crossVectors(direction, across);
 
 		// Everything that can cast or catch a shadow: the table plus thrown dice.
 		const reach = maxwidth * 0.6;
@@ -321,37 +369,96 @@ class DiceBox {
 			corners.push(new THREE.Vector3(x * width * 1.1, y * height * 1.1, z));
 		}
 
-		const view = new THREE.Matrix4(), corner = new THREE.Vector3();
-		const origin = new THREE.Vector3();
-		for (let i = 0; i < count; i++) {
-			const light = this.lights[i];
-			const offset = softboxSample(i, count);
-			light.position.copy(direction)
-				.addScaledVector(across, offset.x * spread)
-				.addScaledVector(along, offset.y * spread)
-				.normalize().multiplyScalar(maxwidth * 4);
-			light.target.position.set(0, 0, 0);
+		if (positional) {
+			const targetCenter = new THREE.Vector3(0, 0, 0);
+			const toTarget = targetCenter.clone().sub(lampCenter).normalize();
+			const across = new THREE.Vector3(0, 0, 1).cross(toTarget);
+			if (across.lengthSq() < 1e-8) across.set(1, 0, 0);
+			across.normalize();
+			const along = new THREE.Vector3().crossVectors(toTarget, across).normalize();
+			const softboxRadius = spread * Math.min(lampCenter.length(), maxwidth * 1.1);
+			const axis = new THREE.Vector3(), rel = new THREE.Vector3();
 
-			// Fit the shadow map tightly around the board as this light sees it.
-			const camera = light.shadow.camera;
-			view.lookAt(light.position, origin, camera.up).setPosition(light.position).invert();
-			const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
-			for (const point of corners) {
-				corner.copy(point).applyMatrix4(view);
-				min.min(corner);
-				max.max(corner);
+			for (let i = 0; i < count; i++) {
+				const light = this.lights[i];
+				const offset = softboxSample(i, count);
+				light.position.copy(lampCenter)
+					.addScaledVector(across, offset.x * softboxRadius)
+					.addScaledVector(along, offset.y * softboxRadius);
+				light.position.z = Math.max(220, light.position.z);
+				light.target.position.copy(targetCenter);
+
+				axis.copy(targetCenter).sub(light.position).normalize();
+				let maxCornerAngle = 0;
+				let minDepth = Infinity;
+				let maxDepth = 0;
+				for (const point of corners) {
+					rel.copy(point).sub(light.position);
+					const dist = rel.length();
+					if (dist < 1e-6) continue;
+					const depth = rel.dot(axis);
+					if (depth < minDepth) minDepth = depth;
+					if (depth > maxDepth) maxDepth = depth;
+					const angle = Math.acos(THREE.MathUtils.clamp(depth / dist, -1, 1));
+					if (angle > maxCornerAngle) maxCornerAngle = angle;
+				}
+
+				light.angle = THREE.MathUtils.clamp(maxCornerAngle + 0.14, 0.35, THREE.MathUtils.degToRad(80));
+				light.penumbra = 0.12;
+				light.decay = 0;
+				light.distance = 0;
+
+				const camera = light.shadow.camera;
+				camera.near = Math.max(40, minDepth - maxwidth * 0.12);
+				camera.far = Math.max(camera.near + 400, maxDepth + maxwidth * 0.25);
+				camera.fov = THREE.MathUtils.radToDeg(2 * light.angle * light.shadow.focus);
+				camera.updateProjectionMatrix();
+
+				const lampDist = Math.max(1, targetCenter.distanceTo(light.position));
+				const texel = (2 * lampDist * Math.tan(light.angle)) / quality.mapSize;
+				const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
+				light.shadow.radius = Math.max(1, blur / texel);
+				light.shadow.normalBias = texel * 1.5;
 			}
-			camera.left = min.x; camera.right = max.x;
-			camera.bottom = min.y; camera.top = max.y;
-			camera.near = Math.max(1, -max.z - maxwidth * 0.1);
-			camera.far = -min.z + maxwidth * 0.1;
-			camera.updateProjectionMatrix();
+		} else {
+			// Two axes across the face of the softbox.
+			const across = new THREE.Vector3(0, 0, 1).cross(direction);
+			if (across.lengthSq() < 1e-8) across.set(1, 0, 0);
+			across.normalize();
+			const along = new THREE.Vector3().crossVectors(direction, across);
 
-			const texel = Math.max(max.x - min.x, max.y - min.y) / quality.mapSize;
-			// Blur each shadow just enough to blend it into its neighbours.
-			const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
-			light.shadow.radius = Math.max(1, blur / texel);
-			light.shadow.normalBias = texel * 1.5;
+			const view = new THREE.Matrix4(), corner = new THREE.Vector3();
+			const origin = new THREE.Vector3();
+			for (let i = 0; i < count; i++) {
+				const light = this.lights[i];
+				const offset = softboxSample(i, count);
+				light.position.copy(direction)
+					.addScaledVector(across, offset.x * spread)
+					.addScaledVector(along, offset.y * spread)
+					.normalize().multiplyScalar(maxwidth * 4);
+				light.target.position.set(0, 0, 0);
+
+				// Fit the shadow map tightly around the board as this light sees it.
+				const camera = light.shadow.camera;
+				view.lookAt(light.position, origin, camera.up).setPosition(light.position).invert();
+				const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+				for (const point of corners) {
+					corner.copy(point).applyMatrix4(view);
+					min.min(corner);
+					max.max(corner);
+				}
+				camera.left = min.x; camera.right = max.x;
+				camera.bottom = min.y; camera.top = max.y;
+				camera.near = Math.max(1, -max.z - maxwidth * 0.1);
+				camera.far = -min.z + maxwidth * 0.1;
+				camera.updateProjectionMatrix();
+
+				const texel = Math.max(max.x - min.x, max.y - min.y) / quality.mapSize;
+				// Blur each shadow just enough to blend it into its neighbours.
+				const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
+				light.shadow.radius = Math.max(1, blur / texel);
+				light.shadow.normalBias = texel * 1.5;
+			}
 		}
 
 		if (this.light_rim) {
@@ -374,10 +481,9 @@ class DiceBox {
 		}
 	}
 
-	// Builds the key light as a small cluster of directional lights spread over
-	// the face of an imaginary softbox. Their shadows overlap where a die touches
-	// the table and fan out with height, like the shadow of an actual lamp:
-	// tight and dark at the contact, wider and lighter further away.
+	// Builds the key light as a small cluster of directional or spot lights spread
+	// over an imaginary softbox. Their shadows overlap where a die touches the
+	// table and fan out with height, like the shadow of an actual lamp.
 	setupLighting() {
 		for (const light of this.lights) {
 			this.scene.remove(light.target);
@@ -395,13 +501,16 @@ class DiceBox {
 		const quality = this.getShadowQuality();
 		const softness = Math.max(0, Number(this.shadow_softness) || 0);
 		const count = softness > 0 ? quality.lights : 1;
+		const positional = this.isPositionalLight();
 
 		this.lights = [];
 		for (let i = 0; i < count; i++) {
-			const light = new THREE.DirectionalLight(this.color_spotlight, this.light_intensity * Math.PI / count);
+			const light = positional
+				? new THREE.SpotLight(this.color_spotlight, this.light_intensity * Math.PI / count, 0, Math.PI / 3, 0.12, 0)
+				: new THREE.DirectionalLight(this.color_spotlight, this.light_intensity * Math.PI / count);
 			light.castShadow = this.shadows;
 			light.shadow.mapSize.set(quality.mapSize, quality.mapSize);
-			light.shadow.bias = -0.0002;
+			light.shadow.bias = positional ? -0.0004 : -0.0002;
 			this.scene.add(light.target);
 			this.scene.add(light);
 			this.lights.push(light);

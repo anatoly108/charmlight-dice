@@ -15,6 +15,16 @@ export interface LightVector {
 
 export type LightDirection = LightAngles | LightVector
 
+/** Local 3D lamp target over the table in normalized container coordinates. */
+export interface LightPosition {
+  /** Horizontal offset: -1 = left edge, 0 = center, 1 = right edge (values beyond +/-1 move further out). */
+  x: number
+  /** Vertical offset: 1 = top edge, 0 = center, -1 = bottom edge. */
+  y: number
+  /** Height over the table as a fraction of the container's major axis. */
+  z?: number
+}
+
 /** "none" is Phong plastic: a big soft sheen, no reflections. "plastic" is PBR plastic: physically based, with studio reflections. */
 export type DiceMaterial = 'none' | 'plastic' | 'metal' | 'wood' | 'glass' | 'perfectmetal'
 /** Every key is optional. A missing key keeps the material's own value. */
@@ -112,6 +122,8 @@ export interface DiceBoxOptions {
   light_intensity?: number
   /** Default { azimuth: 315, elevation: 58 }. */
   light_direction?: LightDirection
+  /** Optional local 3D lamp position in normalized table coordinates. */
+  light_position?: LightPosition | null
   /** Darkness of shadows on the table, 0 to 1. Default 0.5. */
   shadow_opacity?: number
   /** Default 0x000000. */
@@ -192,6 +204,8 @@ export class DiceBox {
 
   /** Aims the key light right away, without awaiting updateConfig(). */
   setLightDirection(direction: LightDirection): void
+  /** Places a local 3D key light over the table right away, casting radial shadows. */
+  setLightPosition(position: LightPosition | null): void
   setShadows(enabled: boolean): void
   enableShadows(): void
   disableShadows(): void

@@ -266,3 +266,75 @@ test('instant resting dice accept in-place light sweeps and subsequent add() rol
     await page.close();
   }
 });
+
+test('setLightPosition casts radial outward shadows from a local 3D light between placed dice', { timeout: 60_000 }, async () => {
+  const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' || /THREE.*(?:deprecated|removed)|not a property of THREE/i.test(message.text())) {
+      errors.push(message.text());
+    }
+  });
+  page.on('response', response => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
+  try {
+    await page.goto(`${origin}/tests/browser/index.html?material=plastic`);
+    await page.evaluate(() => window.ready);
+    const result = await page.evaluate(() => {
+      box.place([
+        { type: 'd20', x: -0.45, y: 0, value: 14, rotation: 0 },
+        { type: 'd20', x: 0.45, y: 0, value: 20, rotation: 0 },
+      ]);
+      box.setLightPosition({ x: 0.1, y: 0.05 });
+      const initialSpots = [...box.lights];
+      box.setLightPosition({ x: 0, y: 0 });
+      const reusedSpotLights =
+        initialSpots.length > 0 &&
+        initialSpots.every((light, idx) => box.lights[idx] === light && light.isSpotLight);
+
+      const gl = box.renderer.getContext();
+      const width = gl.drawingBufferWidth;
+      const withDesk = new Uint8Array(width * gl.drawingBufferHeight * 4);
+      const diceOnly = new Uint8Array(withDesk.length);
+
+      box.desk.visible = true;
+      box.renderer.render(box.scene, box.camera);
+      gl.readPixels(0, 0, width, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, withDesk);
+
+      box.desk.visible = false;
+      box.renderer.render(box.scene, box.camera);
+      gl.readPixels(0, 0, width, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, diceOnly);
+      box.desk.visible = true;
+
+      let leftWeight = 0, leftShadowX = 0, leftDice = 0, leftDiceX = 0;
+      let rightWeight = 0, rightShadowX = 0, rightDice = 0, rightDiceX = 0;
+      const half = width / 2;
+      for (let i = 0; i < withDesk.length; i += 4) {
+        const x = (i / 4) % width;
+        const added = Math.max(0, withDesk[i + 3] - diceOnly[i + 3]);
+        const isDie = diceOnly[i + 3] > 250;
+        if (x < half) {
+          leftWeight += added; leftShadowX += added * x;
+          if (isDie) { leftDice++; leftDiceX += x; }
+        } else {
+          rightWeight += added; rightShadowX += added * x;
+          if (isDie) { rightDice++; rightDiceX += x; }
+        }
+      }
+
+      return {
+        reusedSpotLights,
+        leftOffset: (leftShadowX / leftWeight - leftDiceX / leftDice) / width,
+        rightOffset: (rightShadowX / rightWeight - rightDiceX / rightDice) / width,
+        glError: gl.getError(),
+      };
+    });
+    assert.equal(result.reusedSpotLights, true, 'setLightPosition must reuse SpotLight objects');
+    assert.ok(result.leftOffset < -0.002, `center light must cast left die shadow outward left: ${result.leftOffset}`);
+    assert.ok(result.rightOffset > 0.002, `center light must cast right die shadow outward right: ${result.rightOffset}`);
+    assert.equal(result.glError, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
