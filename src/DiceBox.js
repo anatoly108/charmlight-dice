@@ -72,8 +72,14 @@ const RIM_ELEVATION = THREE.MathUtils.degToRad(25)
 const ENVIRONMENT_BRIGHT_AZIMUTH = THREE.MathUtils.degToRad(160)
 // Half the angle the softbox covers in the sky at shadow_softness 1.
 const SOFTBOX_ANGLE = 4
-// Rough height of a resting die, used to size the shadow blur.
+// Rough height of a resting die at the default baseScale of 100, used to size the shadow blur.
 const DIE_HEIGHT = 150
+// The softbox's lights each cast a copy of a die's shadow. Each copy is blurred by
+// this share of the gap between neighbouring copies, so together they blend into
+// one soft shadow instead of a stack of hard ones.
+const SHADOW_BLEND = 0.6
+// With a single light there are no copies: blur by this share of the softbox's penumbra.
+const SHADOW_BLEND_SINGLE = 0.3
 
 let contactShadowTexture, contactShadowGeometry
 
@@ -351,6 +357,14 @@ class DiceBox {
 		);
 	}
 
+	// How much to blur each light's shadow, for a softbox `size` across (as a
+	// length, or as an angle for distant lights) seen from the top of a die.
+	shadowBlur(size, count) {
+		if (count === 1) return size * SHADOW_BLEND_SINGLE;
+		// Neighbouring lights on the softbox sit about this far apart.
+		return size / Math.sqrt(count) * SHADOW_BLEND;
+	}
+
 	positionLights() {
 		const width = this.display.containerWidth, height = this.display.containerHeight;
 		const maxwidth = Math.max(width, height);
@@ -361,6 +375,7 @@ class DiceBox {
 		const softness = Math.max(0, Number(this.shadow_softness) || 0);
 		const spread = Math.tan(THREE.MathUtils.degToRad(SOFTBOX_ANGLE)) * softness;
 		const count = this.lights.length;
+		const dieHeight = DIE_HEIGHT * (Number(this.baseScale) || 100) / 100;
 
 		// Everything that can cast or catch a shadow: the table plus thrown dice.
 		const reach = maxwidth * 0.6;
@@ -416,7 +431,10 @@ class DiceBox {
 
 				const lampDist = Math.max(1, targetCenter.distanceTo(light.position));
 				const texel = (2 * lampDist * Math.tan(light.angle)) / quality.mapSize;
-				const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
+				// Lights spaced `spacing` apart, at `lampHeight` over the top of a die,
+				// put the copies of its shadow this far apart on the table.
+				const lampHeight = Math.max(dieHeight, light.position.z - dieHeight);
+				const blur = this.shadowBlur(2 * softboxRadius, count) * dieHeight / lampHeight;
 				light.shadow.radius = Math.max(1, blur / texel);
 				light.shadow.normalBias = texel * 1.5;
 			}
@@ -454,8 +472,9 @@ class DiceBox {
 				camera.updateProjectionMatrix();
 
 				const texel = Math.max(max.x - min.x, max.y - min.y) / quality.mapSize;
-				// Blur each shadow just enough to blend it into its neighbours.
-				const blur = DIE_HEIGHT * spread * (count === 1 ? 0.6 : 0.9 / Math.sqrt(count));
+				// Directions `spread` apart put the copies of a die's shadow about this far
+				// apart on the table; the lower the light, the further.
+				const blur = this.shadowBlur(2 * spread, count) * dieHeight / Math.max(0.25, direction.z);
 				light.shadow.radius = Math.max(1, blur / texel);
 				light.shadow.normalBias = texel * 1.5;
 			}

@@ -124,6 +124,25 @@ test('shadow softness and quality choose the size of the light cluster', () => {
   assert.equal(soft.desk.material.opacity, 0.5);
 });
 
+test('each shadow copy is blurred to blend with its neighbours', () => {
+  const radius = options => {
+    const box = makeBox({ shadow_quality: 'high', shadow_softness: 1.3, ...options });
+    return box.lights.reduce((sum, light) => sum + light.shadow.radius, 0) / box.lights.length;
+  };
+  // A lamp off to the side, as on a landing page: the copies must not stay
+  // nearly hard (the blur used to fall under one texel and be clamped to 1).
+  const lamp = { x: -0.9, y: 0.5 };
+  assert.ok(radius({ light_position: lamp }) > 2.5, `blur too small to merge the copies: ${radius({ light_position: lamp })}`);
+  // Bigger dice cast copies further apart.
+  assert.ok(radius({ light_position: lamp, baseScale: 132 }) > radius({ light_position: lamp }) * 1.2);
+  assert.ok(radius({ light_direction: { azimuth: 315, elevation: 40 }, baseScale: 132 })
+    > radius({ light_direction: { azimuth: 315, elevation: 40 } }) * 1.2);
+  // A lamp that comes down towards the dice fans the copies out further.
+  assert.ok(radius({ light_position: { x: 0, y: 0.2, z: 0.45 } }) > radius({ light_position: { x: 0, y: 0.2, z: 1.3 } }));
+  // A lower distant light, too.
+  assert.ok(radius({ light_direction: { azimuth: 315, elevation: 25 } }) > radius({ light_direction: { azimuth: 315, elevation: 70 } }));
+});
+
 test('contact shadows sit under resting dice, fade with height and leave with the die', () => {
   const factory = new DiceFactory({ baseScale: 100 });
   factory.applyColorSet({
