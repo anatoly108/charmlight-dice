@@ -38,6 +38,7 @@ for (const viewport of [{ width: 900, height: 600 }, { width: 390, height: 844 }
         await page.evaluate(() => window.ready);
         const state = await page.evaluate(async () => {
           const result = await box.roll('4d20@1,7,13,20');
+          const faces = box.diceList.map(die => die.getFaceValue().value);
           const gl = box.renderer.getContext();
           // Render immediately before reading: the default canvas does not
           // preserve its drawing buffer between animation frames.
@@ -86,6 +87,12 @@ for (const viewport of [{ width: 900, height: 600 }, { width: 390, height: 844 }
 
           // Shadows must fall away from the light: measure how far the table
           // shadow sits from the dice that cast it, for two opposite lights.
+          // Placed dice: thrown ones can land by an edge, where the canvas cuts
+          // their shadow off and skews the measure.
+          box.place([
+            { type: 'd20', x: -0.35, y: 0.25, value: 1 }, { type: 'd20', x: 0.35, y: 0.25, value: 7 },
+            { type: 'd20', x: -0.35, y: -0.25, value: 13 }, { type: 'd20', x: 0.35, y: -0.25, value: 20 },
+          ]);
           const shadowOffset = azimuth => {
             box.setLightDirection({ azimuth, elevation: 35 });
             box.desk.visible = true;
@@ -140,13 +147,13 @@ for (const viewport of [{ width: 900, height: 600 }, { width: 390, height: 844 }
           box.renderer.render(box.scene, box.camera);
           return {
             revision, values: result.sets[0].rolls.map(die => die.value),
-            faces: box.diceList.map(die => die.getFaceValue().value),
+            faces,
             visible, bright, glError: gl.getError(),
             shadow, reflected, fromRight, fromLeft, relief, hooks, plain, layered, layerError, restored, lights: box.lights.length, pixelRatio: box.renderer.getPixelRatio(),
             toneMapping: box.renderer.toneMapping,
             environment: Boolean(box.scene.environment),
             webglVersion: gl.getParameter(gl.VERSION),
-            colorSpaces: box.diceList[0].material.map(material => material.map.colorSpace),
+            colorSpaces: box.diceList[0].geometry.groups.map(group => box.diceList[0].material[group.materialIndex].map.colorSpace),
           };
         });
         assert.equal(state.revision, '187');

@@ -2,8 +2,8 @@ const assert = require('node:assert/strict');
 const { before, test } = require('node:test');
 const { loadDice } = require('./helpers/load-dice.cjs');
 
-let DiceBox, DiceFactory, THREE, TEXTURELIST, COLORSETS, MATERIALTYPES, randomLook;
-before(async () => { ({ DiceBox, DiceFactory, THREE, TEXTURELIST, COLORSETS, MATERIALTYPES, randomLook } = await loadDice()); });
+let DiceBox, DiceFactory, dieFaces, THREE, TEXTURELIST, COLORSETS, MATERIALTYPES, randomLook;
+before(async () => { ({ DiceBox, DiceFactory, dieFaces, THREE, TEXTURELIST, COLORSETS, MATERIALTYPES, randomLook } = await loadDice()); });
 
 // Drawing is a browser responsibility; these checks exercise the actual
 // generated textures/materials and scene lighting with a minimal canvas boundary.
@@ -26,9 +26,33 @@ test('generated face colors use sRGB while bump textures remain linear data', ()
     texture: { name: 'none', material: 'glass' },
   });
   const mesh = factory.create('d20');
-  for (const material of mesh.material) {
+  for (const group of mesh.geometry.groups) {
+    const material = mesh.material[group.materialIndex];
     assert.equal(material.map.colorSpace, THREE.SRGBColorSpace);
     if (material.bumpMap) assert.equal(material.bumpMap.colorSpace, THREE.NoColorSpace);
+  }
+});
+
+test('a die draws one group per material and keeps one face per triangle', () => {
+  const factory = new DiceFactory({ baseScale: 100 });
+  factory.applyColorSet({
+    id: 'groups-test', foreground: '#f4d899', background: '#48364e', outline: '#181220',
+    texture: { name: 'none', material: 'plastic' },
+  });
+  for (const type of ['d4', 'd6', 'd8', 'd10', 'd12', 'd20', 'd100']) {
+    const mesh = factory.create(type);
+    const { groups } = mesh.geometry;
+    const faces = dieFaces(mesh.geometry);
+    const triangles = mesh.geometry.getAttribute('position').count / 3;
+    assert.equal(faces.length, triangles, `${type}: one face per triangle`);
+    const used = new Set(faces.map(face => face.materialIndex));
+    assert.equal(groups.length, used.size, `${type}: one draw call per material`);
+    assert.equal(groups.reduce((sum, group) => sum + group.count, 0), triangles * 3, `${type}: every triangle drawn`);
+    // Labels the die never shows get no textures (a d4 turns its labels instead).
+    mesh.material.forEach((material, index) => {
+      if (used.has(index)) assert.ok(material.map, `${type}: drawn material ${index} is textured`);
+      else if (type !== 'd4' && index > Math.max(...used)) assert.equal(material.map, null, `${type}: material ${index} is never drawn`);
+    });
   }
 });
 
@@ -98,6 +122,25 @@ test('shadow softness and quality choose the size of the light cluster', () => {
   assert.ok(spread > 0.1 && spread < 0.2, 'a softer light is a wider cluster');
   assert.ok(soft.lights.every(light => light.castShadow));
   assert.equal(soft.desk.material.opacity, 0.5);
+});
+
+test('each shadow copy is blurred to blend with its neighbours', () => {
+  const radius = options => {
+    const box = makeBox({ shadow_quality: 'high', shadow_softness: 1.3, ...options });
+    return box.lights.reduce((sum, light) => sum + light.shadow.radius, 0) / box.lights.length;
+  };
+  // A lamp off to the side, as on a landing page: the copies must not stay
+  // nearly hard (the blur used to fall under one texel and be clamped to 1).
+  const lamp = { x: -0.9, y: 0.5 };
+  assert.ok(radius({ light_position: lamp }) > 2.5, `blur too small to merge the copies: ${radius({ light_position: lamp })}`);
+  // Bigger dice cast copies further apart.
+  assert.ok(radius({ light_position: lamp, baseScale: 132 }) > radius({ light_position: lamp }) * 1.2);
+  assert.ok(radius({ light_direction: { azimuth: 315, elevation: 40 }, baseScale: 132 })
+    > radius({ light_direction: { azimuth: 315, elevation: 40 } }) * 1.2);
+  // A lamp that comes down towards the dice fans the copies out further.
+  assert.ok(radius({ light_position: { x: 0, y: 0.2, z: 0.45 } }) > radius({ light_position: { x: 0, y: 0.2, z: 1.3 } }));
+  // A lower distant light, too.
+  assert.ok(radius({ light_direction: { azimuth: 315, elevation: 25 } }) > radius({ light_direction: { azimuth: 315, elevation: 70 } }));
 });
 
 test('contact shadows sit under resting dice, fade with height and leave with the die', () => {
