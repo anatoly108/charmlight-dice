@@ -146,7 +146,7 @@ for (const viewport of [{ width: 900, height: 600 }, { width: 390, height: 844 }
             toneMapping: box.renderer.toneMapping,
             environment: Boolean(box.scene.environment),
             webglVersion: gl.getParameter(gl.VERSION),
-            colorSpaces: box.diceList[0].material.map(material => material.map.colorSpace),
+            colorSpaces: box.diceList[0].geometry.groups.map(group => box.diceList[0].material[group.materialIndex].map.colorSpace),
           };
         });
         assert.equal(state.revision, '187');

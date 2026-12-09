@@ -3,7 +3,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js"
 import * as CANNON from "cannon-es"
 
 import { DiceNotation } from './DiceNotation.js';
-import { DiceFactory } from './DiceFactory.js';
+import { DiceFactory, dieFaces, mergeFaceGroups, cloneDieGeometry } from './DiceFactory.js';
 import { DiceColors } from './DiceColors.js';
 import { THEMES } from './const/themes.js';
 // import CannonDebugger from 'cannon-es-debugger'
@@ -552,6 +552,12 @@ class DiceBox {
 		this.scene.add(dicemesh.contactShadow);
 	}
 
+	// A die whose result was forced owns a copy of its type's geometry: free it
+	// with the die. The shared geometry of the type stays.
+	releaseDieGeometry(dicemesh) {
+		if (dicemesh.geometry?.userData?.owned) dicemesh.geometry.dispose();
+	}
+
 	removeContactShadow(dicemesh) {
 		if (!dicemesh.contactShadow) return;
 		this.scene.remove(dicemesh.contactShadow);
@@ -639,7 +645,7 @@ class DiceBox {
 		const up = new THREE.Vector3(0, 0, 1), normal = new THREE.Vector3();
 		const normals = dicemesh.geometry.getAttribute('normal');
 		let closest = null, closestAngle = Infinity;
-		for (const group of dicemesh.geometry.groups) {
+		for (const group of dieFaces(dicemesh.geometry)) {
 			if (group.materialIndex === 0) continue;
 			const angle = normal.fromBufferAttribute(normals, group.start).applyQuaternion(dicemesh.quaternion).angleTo(up);
 			if (angle < closestAngle) {
@@ -700,6 +706,7 @@ class DiceBox {
 		while (dice = this.diceList.pop()) {
 			this.scene.remove(dice);
 			this.removeContactShadow(dice);
+			this.releaseDieGeometry(dice);
 			if (dice.body) this.world.removeBody(dice.body);
 			for (const material of [].concat(dice.material)) material.dispose();
 		}
@@ -1166,7 +1173,8 @@ class DiceBox {
 
 		// find material index for corresponding value -> face and swap them
 		// must clone the geom before modifying it
-		let geom = dicemesh.geometry.clone();
+		let geom = cloneDieGeometry(dicemesh.geometry);
+		const faces = dieFaces(geom);
 
 		// find list of faces that use the matching material index for the given value/result
 		let geomindex_value = [];
@@ -1192,8 +1200,8 @@ class DiceBox {
 		//and probably some third rule eventually...
 
 		// let normals = geom.getAttribute('normal').array;
-		for (var i = 0, l = geom.groups.length; i < l; ++i) {
-			const face = geom.groups[i];
+		for (var i = 0, l = faces.length; i < l; ++i) {
+			const face = faces[i];
 			const matindex = face.materialIndex;
 
 			if (matindex == material_value) {
@@ -1210,14 +1218,14 @@ class DiceBox {
 
 		//swap the materials
 		for(let i = 0, l = geomindex_result.length; i < l; i++) {
-			geom.groups[geomindex_result[i]].materialIndex = material_value;
+			faces[geomindex_result[i]].materialIndex = material_value;
 		}
 
 		for(let i = 0, l = geomindex_value.length; i < l; i++) {
-			geom.groups[geomindex_value[i]].materialIndex = material_result;
+			faces[geomindex_value[i]].materialIndex = material_result;
 		}
 
-		dicemesh.geometry = geom;
+		dicemesh.geometry = mergeFaceGroups(geom);
 		dicemesh.result = [];
 	}
 
@@ -1229,10 +1237,11 @@ class DiceBox {
 		if (!(value >= 1 && value <= 4)) return;
 
 		let num = result - value;
-		let geom = dicemesh.geometry.clone();
+		let geom = cloneDieGeometry(dicemesh.geometry);
+		const faces = dieFaces(geom);
 
-		for (let i = 0, l = geom.groups.length; i < l; ++i) {
-			const face = geom.groups[i];
+		for (let i = 0, l = faces.length; i < l; ++i) {
+			const face = faces[i];
 			let matindex = face.materialIndex;
 			if (matindex == 0) continue;
         
@@ -1248,7 +1257,7 @@ class DiceBox {
 			dicemesh.material = this.DiceFactory.createMaterials(diceobj, 0, 0, false, num);
 		}
 
-		dicemesh.geometry = geom;
+		dicemesh.geometry = mergeFaceGroups(geom);
 	}
 
 	//spawns one dicemesh object from a single vectordata object
@@ -1545,6 +1554,7 @@ class DiceBox {
 		while (dice = this.diceList.pop()) {
 			this.scene.remove(dice); 
 			this.removeContactShadow(dice);
+			this.releaseDieGeometry(dice);
 			if (dice.body) this.world.removeBody(dice.body);
 		}
 		this.render();
@@ -1647,10 +1657,10 @@ class DiceBox {
 
 			let faceGroup =
 				targetMaterialIndex !== null
-					? geom.groups.find((group) => group.materialIndex === targetMaterialIndex)
+					? dieFaces(geom).find((group) => group.materialIndex === targetMaterialIndex)
 					: null;
 			if (!faceGroup) {
-				faceGroup = geom.groups.find((group) => group.materialIndex > 0) || geom.groups[0];
+				faceGroup = dieFaces(geom).find((group) => group.materialIndex > 0) || dieFaces(geom)[0];
 			}
 
 			const normalsAttr = geom.getAttribute('normal');
@@ -1912,6 +1922,7 @@ class DiceBox {
 				if (mesh.body) this.world.removeBody(mesh.body);
 				this.scene.remove(mesh);
 				this.removeContactShadow(mesh);
+				this.releaseDieGeometry(mesh);
 				mesh.storeRolledValue('remove');
 				results.push(this.getDiceResults(dieId))
 			})

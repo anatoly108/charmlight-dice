@@ -6,6 +6,38 @@ import {DICE_GEOM} from "./const/dice.js"
 import * as THREE from "three"
 import * as CANNON from "cannon-es"
 
+// A die's geometry has one group per triangle, which the code that reads and
+// forces results relies on (the face a triangle belongs to). Drawn that way,
+// every triangle is its own draw call, in the main pass and again in each
+// shadow pass. So the per-triangle groups are kept as the die's faces, and the
+// renderer gets one group per run of triangles that share a material.
+export function dieFaces(geometry) {
+	return geometry.userData.faces || geometry.groups;
+}
+
+export function mergeFaceGroups(geometry) {
+	const faces = dieFaces(geometry);
+	const groups = [];
+	for (const face of faces) {
+		const last = groups[groups.length - 1];
+		if (last && last.materialIndex === face.materialIndex && last.start + last.count === face.start) {
+			last.count += face.count;
+		} else {
+			groups.push({ start: face.start, count: face.count, materialIndex: face.materialIndex });
+		}
+	}
+	geometry.userData = { ...geometry.userData, faces };
+	geometry.groups = groups;
+	return geometry;
+}
+
+// clone() shares userData with the source; a die whose faces change needs its own.
+export function cloneDieGeometry(geometry) {
+	const clone = geometry.clone();
+	clone.userData = { ...geometry.userData, faces: dieFaces(geometry).map(face => ({ ...face })), owned: true };
+	return clone;
+}
+
 const defaultConfig = {
 	baseScale: 100,
 	bumpMapping: true,
@@ -36,28 +68,39 @@ function makeNormalMap(heightCanvas) {
 	if (typeof context.getImageData !== 'function') return null;
 	const width = heightCanvas.width, height = heightCanvas.height;
 	const source = context.getImageData(0, 0, width, height).data;
-	const heights = new Float32Array(width * height);
-	for (let i = 0; i < heights.length; i++) {
-		heights[i] = (source[i * 4] * 0.299 + source[i * 4 + 1] * 0.587 + source[i * 4 + 2] * 0.114) / 255;
+	// One extra row and column on every side, copied from the edge, so the
+	// slopes below need no bounds checks.
+	const stride = width + 2;
+	const heights = new Float32Array(stride * (height + 2));
+	for (let y = 0; y < height; y++) {
+		const row = (y + 1) * stride + 1;
+		for (let x = 0, i = y * width * 4; x < width; x++, i += 4) {
+			heights[row + x] = (source[i] * 0.299 + source[i + 1] * 0.587 + source[i + 2] * 0.114) / 255;
+		}
+		heights[row - 1] = heights[row];
+		heights[row + width] = heights[row + width - 1];
 	}
-	const at = (x, y) => heights[Math.min(height - 1, Math.max(0, y)) * width + Math.min(width - 1, Math.max(0, x))];
+	heights.copyWithin(0, stride, stride * 2);
+	heights.copyWithin((height + 1) * stride, height * stride, (height + 1) * stride);
 	const canvas = document.createElement("canvas");
 	canvas.width = width;
 	canvas.height = height;
 	const target = canvas.getContext("2d");
 	const image = target.createImageData(width, height);
+	const data = image.data;
 	for (let y = 0; y < height; y++) {
-		for (let x = 0; x < width; x++) {
+		const mid = (y + 1) * stride + 1, up = mid - stride, down = mid + stride;
+		for (let x = 0, i = y * width * 4; x < width; x++, i += 4) {
 			// Sobel slopes, smoothed across three rows and columns.
-			const dx = (at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x - 1, y) + at(x - 1, y + 1));
-			const dy = (at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1));
+			const dx = (heights[up + x + 1] + 2 * heights[mid + x + 1] + heights[down + x + 1]) - (heights[up + x - 1] + 2 * heights[mid + x - 1] + heights[down + x - 1]);
+			const dy = (heights[down + x - 1] + 2 * heights[down + x] + heights[down + x + 1]) - (heights[up + x - 1] + 2 * heights[up + x] + heights[up + x + 1]);
 			// Canvas rows run down while texture space runs up, hence +dy.
 			const nx = -dx * NORMAL_STRENGTH, ny = dy * NORMAL_STRENGTH;
-			const length = Math.hypot(nx, ny, 1), i = (y * width + x) * 4;
-			image.data[i] = (nx / length * 0.5 + 0.5) * 255;
-			image.data[i + 1] = (ny / length * 0.5 + 0.5) * 255;
-			image.data[i + 2] = (1 / length * 0.5 + 0.5) * 255;
-			image.data[i + 3] = 255;
+			const scale = 127.5 / Math.sqrt(nx * nx + ny * ny + 1);
+			data[i] = nx * scale + 127.5;
+			data[i + 1] = ny * scale + 127.5;
+			data[i + 2] = scale + 127.5;
+			data[i + 3] = 255;
 		}
 	}
 	target.putImageData(image, 0, 0);
@@ -247,6 +290,7 @@ class DiceFactory {
 		let geom = this.geometries[type];
 		if(!geom) {
 			geom = this.createGeometry(diceobj.shape, diceobj.scale * this.baseScale);
+			if (geom) mergeFaceGroups(geom);
 			this.geometries[type] = geom;
 		}
 		if (!geom) return null;
@@ -267,8 +311,9 @@ class DiceFactory {
 
 			let closest_face, closest_angle = Math.PI * 2;
 			let normals = this.geometry.getAttribute('normal').array;
-			for (let i = 0, l = this.geometry.groups.length; i < l; ++i) {
-				let face = this.geometry.groups[i];
+			const faces = dieFaces(this.geometry);
+			for (let i = 0, l = faces.length; i < l; ++i) {
+				let face = faces[i];
 				if (face.materialIndex == 0) continue;
 
 				//Each group consists in 3 vertices of 3 elements (x, y, z) so the offset between faces in the Float32BufferAttribute is 9
@@ -387,6 +432,14 @@ class DiceFactory {
 			margin = this.baseScale * 2;
 		}
 		
+		// Labels beyond the highest material index of the die's geometry are never
+		// drawn (presets register their faces twice): they get a bare material,
+		// which keeps the indices, and no textures.
+		const geometry = diceobj.shape == 'd4' ? null : this.geometries[diceobj.type];
+		const drawn = geometry
+			? Math.max(...dieFaces(geometry).map(face => face.materialIndex)) + 1
+			: labels.length;
+
 		for (var i = 0; i < labels.length; ++i) {
 			var mat;
 			if (this.dice_material != 'none') {
@@ -397,6 +450,11 @@ class DiceFactory {
 				this.applyEnvironment(mat);
 			} else {
 				mat = new THREE.MeshPhongMaterial(this.material_options);
+			}
+
+			if (i >= drawn) {
+				materials.push(mat);
+				continue;
 			}
 
 			let canvasTextures;
@@ -871,15 +929,16 @@ class DiceFactory {
 
 	fixmaterials(mesh, unique_sides) {
 		// this makes the mesh reuse textures for other sides
-		for (let i = 0, l = mesh.geometry.groups.length; i < l; ++i) {
-			var matindex = mesh.geometry.groups[i].materialIndex - 2;
+		const faces = dieFaces(mesh.geometry);
+		for (let i = 0, l = faces.length; i < l; ++i) {
+			var matindex = faces[i].materialIndex - 2;
 			if (matindex < unique_sides) continue;
 
 			let modmatindex = (matindex % unique_sides);
 
-			mesh.geometry.groups[i].materialIndex = modmatindex + 2;
+			faces[i].materialIndex = modmatindex + 2;
 		}
-		mesh.geometry.elementsNeedUpdate = true;
+		mergeFaceGroups(mesh.geometry);
 		return mesh;
 	}
 
