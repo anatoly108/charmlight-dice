@@ -15,6 +15,16 @@ export interface LightVector {
 
 export type LightDirection = LightAngles | LightVector
 
+/** Local 3D lamp target over the table in normalized container coordinates. */
+export interface LightPosition {
+  /** Horizontal offset: -1 = left edge, 0 = center, 1 = right edge (values beyond +/-1 move further out). */
+  x: number
+  /** Vertical offset: 1 = top edge, 0 = center, -1 = bottom edge. */
+  y: number
+  /** Height over the table as a fraction of the container's major axis. */
+  z?: number
+}
+
 /** "none" is Phong plastic: a big soft sheen, no reflections. "plastic" is PBR plastic: physically based, with studio reflections. */
 export type DiceMaterial = 'none' | 'plastic' | 'metal' | 'wood' | 'glass' | 'perfectmetal'
 /** Every key is optional. A missing key keeps the material's own value. */
@@ -112,6 +122,8 @@ export interface DiceBoxOptions {
   light_intensity?: number
   /** Default { azimuth: 315, elevation: 58 }. */
   light_direction?: LightDirection
+  /** Optional local 3D lamp position in normalized table coordinates. */
+  light_position?: LightPosition | null
   /** Darkness of shadows on the table, 0 to 1. Default 0.5. */
   shadow_opacity?: number
   /** Default 0x000000. */
@@ -148,6 +160,23 @@ export interface DiceBoxOptions {
   onRemoveDiceComplete?: (results: DieResult[]) => void
 }
 
+export interface RollOptions {
+  /** Place settled dice on the table immediately without animating the throw. */
+  instant?: boolean
+}
+
+export interface DicePlacement {
+  type: string
+  /** Horizontal table fraction (-0.9 to 0.9 of containerWidth). */
+  x: number
+  /** Vertical table fraction (-0.9 to 0.9 of containerHeight). */
+  y: number
+  /** Top face value to orient upward. */
+  value?: number
+  /** Clockwise in-plane rotation in degrees. */
+  rotation?: number
+}
+
 export class DiceBox {
   /**
    * @param container CSS selector of the element that holds the canvas. Browser only.
@@ -162,8 +191,10 @@ export class DiceBox {
   /** Changes any option at runtime. Light and shadow options apply at once. */
   updateConfig(options?: DiceBoxOptions): Promise<void>
 
+  /** Places settled dice deterministically on the table without physics simulation. */
+  place(placements: DicePlacement[]): DieResult[]
   /** Rolls dice notation. "2d20@7,20" lands on the supplied values. */
-  roll(notation: string): Promise<RollResult>
+  roll(notation: string, options?: RollOptions): Promise<RollResult>
   reroll(diceIds: number[]): Promise<DieResult[]>
   add(notation: string): Promise<DieResult[]>
   remove(diceIds: number[]): Promise<DieResult[]>
@@ -173,6 +204,8 @@ export class DiceBox {
 
   /** Aims the key light right away, without awaiting updateConfig(). */
   setLightDirection(direction: LightDirection): void
+  /** Places a local 3D key light over the table right away, casting radial shadows. */
+  setLightPosition(position: LightPosition | null): void
   setShadows(enabled: boolean): void
   enableShadows(): void
   disableShadows(): void

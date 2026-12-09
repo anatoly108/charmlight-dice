@@ -192,3 +192,149 @@ for (const viewport of [{ width: 900, height: 600 }, { width: 390, height: 844 }
     });
   }
 }
+
+test('instant resting dice accept in-place light sweeps and subsequent add() rolls', { timeout: 90_000 }, async () => {
+  const page = await browser.newPage({ viewport: { width: 900, height: 600 }, deviceScaleFactor: 1 });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' || /THREE.*(?:deprecated|removed)|not a property of THREE/i.test(message.text())) {
+      errors.push(message.text());
+    }
+  });
+  page.on('response', response => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
+  try {
+    await page.goto(`${origin}/tests/browser/index.html?material=plastic`);
+    await page.evaluate(() => window.ready);
+    const result = await page.evaluate(async () => {
+      const initial = await box.roll('3d20', { instant: true });
+      const gl = box.renderer.getContext();
+      box.renderer.render(box.scene, box.camera);
+      const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+      gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let visible = 0;
+      for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 200) visible++;
+
+      const initialLights = [...box.lights];
+      const shadowOffset = azimuth => {
+        box.setLightDirection({ azimuth, elevation: 35 });
+        box.desk.visible = true;
+        box.renderer.render(box.scene, box.camera);
+        gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        box.desk.visible = false;
+        const comparison = new Uint8Array(pixels.length);
+        box.renderer.render(box.scene, box.camera);
+        gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, comparison);
+        box.desk.visible = true;
+        let weight = 0, shadowX = 0, dice = 0, diceX = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          const x = (i / 4) % gl.drawingBufferWidth;
+          const added = Math.max(0, pixels[i + 3] - comparison[i + 3]);
+          weight += added; shadowX += added * x;
+          if (comparison[i + 3] > 250) { dice++; diceX += x; }
+        }
+        return (shadowX / weight - diceX / dice) / gl.drawingBufferWidth;
+      };
+      const fromRight = shadowOffset(90);
+      const fromLeft = shadowOffset(270);
+      const reusedLights = initialLights.length === box.lights.length && initialLights.every((l, i) => box.lights[i] === l);
+
+      const added = await box.add('3d20');
+      return {
+        rollingAfterInstant: box.rolling,
+        initialCount: initial.sets[0].rolls.length,
+        visible,
+        reusedLights,
+        fromRight,
+        fromLeft,
+        addedCount: added.length,
+        totalDice: box.diceList.length,
+        glError: gl.getError(),
+      };
+    });
+    assert.equal(result.rollingAfterInstant, false);
+    assert.equal(result.initialCount, 3);
+    assert.ok(result.visible > 1000, `instant resting dice must render visible pixels: ${result.visible}`);
+    assert.equal(result.reusedLights, true, 'setLightDirection must preserve box.lights object identities');
+    assert.ok(result.fromRight < -0.002, `light from right casts shadow left: ${result.fromRight}`);
+    assert.ok(result.fromLeft > 0.002, `light from left casts shadow right: ${result.fromLeft}`);
+    assert.equal(result.addedCount, 3);
+    assert.equal(result.totalDice, 6);
+    assert.equal(result.glError, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('setLightPosition casts radial outward shadows from a local 3D light between placed dice', { timeout: 60_000 }, async () => {
+  const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' || /THREE.*(?:deprecated|removed)|not a property of THREE/i.test(message.text())) {
+      errors.push(message.text());
+    }
+  });
+  page.on('response', response => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
+  try {
+    await page.goto(`${origin}/tests/browser/index.html?material=plastic`);
+    await page.evaluate(() => window.ready);
+    const result = await page.evaluate(() => {
+      box.place([
+        { type: 'd20', x: -0.45, y: 0, value: 14, rotation: 0 },
+        { type: 'd20', x: 0.45, y: 0, value: 20, rotation: 0 },
+      ]);
+      box.setLightPosition({ x: 0.1, y: 0.05 });
+      const initialSpots = [...box.lights];
+      box.setLightPosition({ x: 0, y: 0 });
+      const reusedSpotLights =
+        initialSpots.length > 0 &&
+        initialSpots.every((light, idx) => box.lights[idx] === light && light.isSpotLight);
+
+      const gl = box.renderer.getContext();
+      const width = gl.drawingBufferWidth;
+      const withDesk = new Uint8Array(width * gl.drawingBufferHeight * 4);
+      const diceOnly = new Uint8Array(withDesk.length);
+
+      box.desk.visible = true;
+      box.renderer.render(box.scene, box.camera);
+      gl.readPixels(0, 0, width, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, withDesk);
+
+      box.desk.visible = false;
+      box.renderer.render(box.scene, box.camera);
+      gl.readPixels(0, 0, width, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, diceOnly);
+      box.desk.visible = true;
+
+      let leftWeight = 0, leftShadowX = 0, leftDice = 0, leftDiceX = 0;
+      let rightWeight = 0, rightShadowX = 0, rightDice = 0, rightDiceX = 0;
+      const half = width / 2;
+      for (let i = 0; i < withDesk.length; i += 4) {
+        const x = (i / 4) % width;
+        const added = Math.max(0, withDesk[i + 3] - diceOnly[i + 3]);
+        const isDie = diceOnly[i + 3] > 250;
+        if (x < half) {
+          leftWeight += added; leftShadowX += added * x;
+          if (isDie) { leftDice++; leftDiceX += x; }
+        } else {
+          rightWeight += added; rightShadowX += added * x;
+          if (isDie) { rightDice++; rightDiceX += x; }
+        }
+      }
+
+      return {
+        reusedSpotLights,
+        leftOffset: (leftShadowX / leftWeight - leftDiceX / leftDice) / width,
+        rightOffset: (rightShadowX / rightWeight - rightDiceX / rightDice) / width,
+        glError: gl.getError(),
+      };
+    });
+    assert.equal(result.reusedSpotLights, true, 'setLightPosition must reuse SpotLight objects');
+    assert.ok(result.leftOffset < -0.002, `center light must cast left die shadow outward left: ${result.leftOffset}`);
+    assert.ok(result.rightOffset > 0.002, `center light must cast right die shadow outward right: ${result.rightOffset}`);
+    assert.equal(result.glError, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
