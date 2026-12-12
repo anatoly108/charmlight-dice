@@ -54,7 +54,9 @@ const GLOW_SIZE = 256
 // dead weight: a die style keeps dozens of 256px canvases, and iOS gives a
 // page little canvas memory (going over gets the page killed and reloaded).
 // So the canvas is shrunk to nothing, which frees it, as soon as the texture
-// is uploaded. A texture is uploaded once; nothing redraws a face canvas.
+// is uploaded. Should the browser lose the graphics context and restore it,
+// three.js uploads every texture again: the factory then draws the freed
+// canvases again first (see restoreTextures).
 function releaseAfterUpload(texture) {
 	if (!texture) return texture;
 	texture.onUpdate = () => {
@@ -67,6 +69,9 @@ function releaseAfterUpload(texture) {
 	};
 	return texture;
 }
+
+// The maps of a die face that are drawn on canvases.
+const FACE_MAPS = ['composite', 'bump', 'normal', 'glow'];
 
 // Sends every drawing call and style to several canvases at once.
 function fanOut(...contexts) {
@@ -292,6 +297,26 @@ class DiceFactory {
 				material.anisotropyRotation = THREE.MathUtils.degToRad(number('anisotropy_angle', 0));
 			}
 			this.applyEnvironment(material);
+		}
+	}
+
+	// After the browser restores a lost graphics context, three.js uploads every
+	// texture again from its image. The face canvases were freed once uploaded,
+	// so they are drawn again here, before the first restored frame, and freed
+	// again once that frame has uploaded them.
+	restoreTextures() {
+		for (const cached of Object.values(this.materials_cache)) {
+			if (typeof cached?.redraw !== 'function') continue;
+			const freed = FACE_MAPS.filter(key => cached[key]?.image?.width === 0);
+			if (freed.length === 0) continue;
+			const fresh = cached.redraw();
+			for (const key of freed) {
+				const texture = cached[key], drawn = fresh[key];
+				if (!drawn) continue;
+				texture.image = drawn.image;
+				texture.needsUpdate = true;
+				releaseAfterUpload(texture);
+			}
 		}
 	}
 
@@ -790,6 +815,8 @@ class DiceFactory {
 			glowMap = releaseAfterUpload(makeGlowMap(canvasGlow));
 		}
 		const textures = {composite:compositetexture,bump:bumpMap,normal:normalMap,glow:glowMap};
+		// How to draw these faces again, should their freed canvases be needed.
+		textures.redraw = () => this.createTextMaterial(diceobj, labels, index, size, margin, texture, forecolor, outlinecolor, backcolor, false);
 
 		if (allowcache) {
 			// cache new texture

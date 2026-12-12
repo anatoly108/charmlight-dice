@@ -756,10 +756,26 @@ class DiceBox {
 		this.environmentTarget = null;
 
 		if (this.renderer) {
+			this.renderer.domElement.removeEventListener?.('webglcontextrestored', this.onContextRestored);
 			this.renderer.dispose();
 			// Browsers only allow a handful of live WebGL contexts per page.
 			this.renderer.forceContextLoss();
 			this.renderer.domElement.remove();
+		}
+	}
+
+	// Bakes the local studio softboxes the dice reflect; no remote environment
+	// assets are needed. Done once, and again if the graphics context is restored.
+	bakeEnvironment() {
+		const environment = new RoomEnvironment();
+		const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+		try {
+			if (this.environmentTarget) this.environmentTarget.dispose();
+			this.environmentTarget = pmremGenerator.fromScene(environment, 0.04);
+			this.scene.environment = this.environmentTarget.texture;
+		} finally {
+			environment.dispose();
+			pmremGenerator.dispose();
 		}
 	}
 
@@ -775,6 +791,19 @@ class DiceBox {
 		// this.cannonDebugger = new CannonDebugger(this.scene,this.world)
 		this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
 		this.container.appendChild(this.renderer.domElement);
+		// three.js handles a restored context first (its listener came first), and
+		// uploads the textures again on the next frame. What it can't restore is
+		// made again for it: the face canvases (freed once uploaded) and the studio
+		// reflections (baked on the GPU, so lost with the context).
+		this.onContextRestored = () => {
+			this.DiceFactory.restoreTextures();
+			// The old reflections' GPU objects went with the lost context: let it go
+			// without disposing, which would delete objects the new context never had.
+			this.environmentTarget = null;
+			this.bakeEnvironment();
+			this.positionLights();
+		};
+		this.renderer.domElement.addEventListener?.('webglcontextrestored', this.onContextRestored);
 		this.renderer.shadowMap.enabled = this.shadows;
 		this.renderer.shadowMap.type = THREE.PCFShadowMap;
 		this.renderer.setClearColor(0x000000, 0);
@@ -782,19 +811,9 @@ class DiceBox {
 		this.renderer.toneMapping = THREE.NeutralToneMapping;
 		this.renderer.toneMappingExposure = 1;
 
-		// Bake local studio softboxes once; no remote environment assets are needed.
-		const environment = new RoomEnvironment();
-		const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-		try {
-			if (this.environmentTarget) this.environmentTarget.dispose();
-			this.environmentTarget = pmremGenerator.fromScene(environment, 0.04);
-			this.scene.environment = this.environmentTarget.texture;
-			// RoomEnvironment is Y-up; the dice board is Z-up.
-			this.scene.environmentRotation.set(Math.PI / 2, 0, 0);
-		} finally {
-			environment.dispose();
-			pmremGenerator.dispose();
-		}
+		this.bakeEnvironment();
+		// RoomEnvironment is Y-up; the dice board is Z-up.
+		this.scene.environmentRotation.set(Math.PI / 2, 0, 0);
 
 		this.setDimensions(this.dimensions);
 

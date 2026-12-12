@@ -73,6 +73,26 @@ test('a face canvas is freed once its texture is on the GPU', () => {
   }
 });
 
+test('a restored graphics context gets freed face canvases drawn again', () => {
+  const factory = new DiceFactory({ baseScale: 100 });
+  factory.applyColorSet({
+    id: 'restore-test', foreground: '#f4d899', background: '#48364e', outline: '#181220',
+    texture: { name: 'none', material: 'plastic' },
+  });
+  const mesh = factory.create('d20');
+  const map = mesh.material[dieFaces(mesh.geometry)[0].materialIndex].map;
+  const version = map.version;
+  map.onUpdate(map); // uploaded, so its canvas is freed
+  assert.equal(map.image.width, 0);
+
+  factory.restoreTextures();
+  assert.ok(map.image.width > 0, 'drawn again');
+  assert.ok(map.version > version, 'and marked for upload');
+  assert.equal(typeof map.onUpdate, 'function', 'to be freed again once uploaded');
+  map.onUpdate(map);
+  assert.equal(map.image.width, 0);
+});
+
 test('a face with a normal map keeps no bump map of the same heights', () => {
   const createElement = globalThis.document.createElement;
   globalThis.document.createElement = () => {
