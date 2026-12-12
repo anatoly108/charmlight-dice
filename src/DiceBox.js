@@ -796,7 +796,12 @@ class DiceBox {
 		// made again for it: the face canvases (freed once uploaded) and the studio
 		// reflections (baked on the GPU, so lost with the context).
 		this.onContextRestored = () => {
-			this.DiceFactory.restoreTextures();
+			const textures = [];
+			for (const cached of Object.values(this.DiceFactory.materials_cache)) textures.push(...Object.values(cached ?? {}));
+			this.scene.traverse(object => {
+				for (const material of [object.material].flat()) if (material) textures.push(...Object.values(material));
+			});
+			this.DiceFactory.restoreTextures(textures, this.renderer);
 			// The old reflections' GPU objects went with the lost context: let it go
 			// without disposing, which would delete objects the new context never had.
 			this.environmentTarget = null;

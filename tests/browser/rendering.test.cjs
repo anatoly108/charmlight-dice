@@ -223,6 +223,12 @@ test('instant resting dice accept in-place light sweeps and subsequent add() rol
       for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 200) visible++;
 
       const initialLights = [...box.lights];
+      // Placed dice for the shadow measure: thrown ones can land by an edge,
+      // where the canvas cuts their shadow off and skews it.
+      box.place([
+        { type: 'd20', x: -0.4, y: 0, value: 1 }, { type: 'd20', x: 0, y: 0, value: 7 },
+        { type: 'd20', x: 0.4, y: 0, value: 13 },
+      ]);
       const shadowOffset = azimuth => {
         box.setLightDirection({ azimuth, elevation: 35 });
         box.desk.visible = true;
@@ -379,13 +385,13 @@ test('dice keep their faces when the browser restores a lost graphics context', 
       // A restore asked for in the same breath as the loss is ignored.
       await new Promise(resolve => setTimeout(resolve, 100));
       await new Promise(resolve => { canvas.addEventListener('webglcontextrestored', resolve, { once: true }); lose.restoreContext(); });
-      const redrawn = face.image.width > 0;
+      // Drawn again and uploaded by the restore itself, so already freed again.
+      const freedAgain = face.image.width === 0;
       const after = look();
-      return { before, after, freed, redrawn, freedAgain: face.image.width === 0, glError: gl.getError() };
+      return { before, after, freed, freedAgain, glError: gl.getError() };
     });
     assert.equal(result.freed, true, 'the face canvas is freed once uploaded');
-    assert.equal(result.redrawn, true, 'a restored context gets the face drawn again before its first frame');
-    assert.equal(result.freedAgain, true, 'and freed again once that frame uploaded it');
+    assert.equal(result.freedAgain, true, 'a restored context draws the face again, uploads it, and frees it again');
     assert.ok(result.after.n > 1000, 'the die is drawn after the restore');
     for (const channel of ['r', 'g', 'b']) {
       assert.ok(Math.abs(result.after[channel] - result.before[channel]) < 6,

@@ -57,15 +57,18 @@ const GLOW_SIZE = 256
 // is uploaded. Should the browser lose the graphics context and restore it,
 // three.js uploads every texture again: the factory then draws the freed
 // canvases again first (see restoreTextures).
+function freeCanvas(image) {
+	if (image && typeof image.width === 'number' && 'getContext' in image) {
+		image.width = 0;
+		image.height = 0;
+	}
+}
+
 function releaseAfterUpload(texture) {
 	if (!texture) return texture;
 	texture.onUpdate = () => {
 		texture.onUpdate = null;
-		const image = texture.image;
-		if (image && typeof image.width === 'number' && 'getContext' in image) {
-			image.width = 0;
-			image.height = 0;
-		}
+		freeCanvas(texture.image);
 	};
 	return texture;
 }
@@ -301,22 +304,32 @@ class DiceFactory {
 	}
 
 	// After the browser restores a lost graphics context, three.js uploads every
-	// texture again from its image. The face canvases were freed once uploaded,
-	// so they are drawn again here, before the first restored frame, and freed
-	// again once that frame has uploaded them.
-	restoreTextures() {
-		for (const cached of Object.values(this.materials_cache)) {
-			if (typeof cached?.redraw !== 'function') continue;
-			const freed = FACE_MAPS.filter(key => cached[key]?.image?.width === 0);
-			if (freed.length === 0) continue;
-			const fresh = cached.redraw();
-			for (const key of freed) {
-				const texture = cached[key], drawn = fresh[key];
+	// texture again from its image, but the face canvases were freed once
+	// uploaded. So each face is drawn again here, before the first restored
+	// frame, and its maps are uploaded and freed straight away, one face at a
+	// time: drawing them all first would bring back, all at once, the canvas
+	// memory that freeing them saves. Takes the textures to look through: those
+	// the factory keeps and those on the dice (some dice skip the cache).
+	restoreTextures(textures, renderer) {
+		const faces = new Map(); // how a face is drawn → its freed maps
+		for (const texture of new Set(textures)) {
+			const face = texture?.userData?.face;
+			if (!face || texture.image?.width !== 0) continue;
+			if (!faces.has(face.redraw)) faces.set(face.redraw, []);
+			faces.get(face.redraw).push(texture);
+		}
+		for (const [redraw, freed] of faces) {
+			const fresh = redraw();
+			for (const texture of freed) {
+				const drawn = fresh[texture.userData.face.key];
 				if (!drawn) continue;
 				texture.image = drawn.image;
 				texture.needsUpdate = true;
 				releaseAfterUpload(texture);
+				renderer.initTexture(texture); // uploads it, which frees it again
 			}
+			// Maps drawn along with them that nothing needs.
+			for (const key of FACE_MAPS) freeCanvas(fresh[key]?.image);
 		}
 	}
 
@@ -815,8 +828,9 @@ class DiceFactory {
 			glowMap = releaseAfterUpload(makeGlowMap(canvasGlow));
 		}
 		const textures = {composite:compositetexture,bump:bumpMap,normal:normalMap,glow:glowMap};
-		// How to draw these faces again, should their freed canvases be needed.
-		textures.redraw = () => this.createTextMaterial(diceobj, labels, index, size, margin, texture, forecolor, outlinecolor, backcolor, false);
+		// How to draw these maps again, should their freed canvases be needed.
+		const redraw = () => this.createTextMaterial(diceobj, labels, index, size, margin, texture, forecolor, outlinecolor, backcolor, false);
+		for (const key of FACE_MAPS) if (textures[key]) textures[key].userData.face = { redraw, key };
 
 		if (allowcache) {
 			// cache new texture

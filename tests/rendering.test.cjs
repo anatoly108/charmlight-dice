@@ -73,24 +73,35 @@ test('a face canvas is freed once its texture is on the GPU', () => {
   }
 });
 
-test('a restored graphics context gets freed face canvases drawn again', () => {
+test('a restored graphics context gets freed face canvases drawn again, one face at a time', () => {
   const factory = new DiceFactory({ baseScale: 100 });
   factory.applyColorSet({
     id: 'restore-test', foreground: '#f4d899', background: '#48364e', outline: '#181220',
     texture: { name: 'none', material: 'plastic' },
   });
-  const mesh = factory.create('d20');
-  const map = mesh.material[dieFaces(mesh.geometry)[0].materialIndex].map;
-  const version = map.version;
-  map.onUpdate(map); // uploaded, so its canvas is freed
-  assert.equal(map.image.width, 0);
+  // A d4 turned to a set result gets materials that skip the cache: they are only on the die.
+  const d4 = factory.create('d4');
+  d4.material = factory.createMaterials(factory.get('d4'), 0, 0, false, 1);
+  const meshes = [factory.create('d20'), d4];
+  const textures = [...new Set(meshes.flatMap(mesh => mesh.material.map(material => material.map)).filter(Boolean))];
+  const versions = textures.map(texture => texture.version);
+  for (const texture of textures) texture.onUpdate(texture); // uploaded, so its canvas is freed
+  assert.ok(textures.every(texture => texture.image.width === 0));
 
-  factory.restoreTextures();
-  assert.ok(map.image.width > 0, 'drawn again');
-  assert.ok(map.version > version, 'and marked for upload');
-  assert.equal(typeof map.onUpdate, 'function', 'to be freed again once uploaded');
-  map.onUpdate(map);
-  assert.equal(map.image.width, 0);
+  const uploaded = [];
+  const renderer = {
+    initTexture(texture) {
+      assert.ok(texture.image.width > 0, 'drawn again before its upload');
+      assert.equal(textures.filter(other => other.image.width > 0).length, 1, 'with the other faces still freed');
+      uploaded.push(texture);
+      texture.onUpdate(texture);
+    },
+  };
+  factory.restoreTextures([...textures, ...textures, 7, null], renderer);
+  assert.deepEqual(new Set(uploaded), new Set(textures), 'each face uploaded once');
+  assert.equal(uploaded.length, textures.length);
+  textures.forEach((texture, i) => assert.ok(texture.version > versions[i], 'marked for upload'));
+  assert.ok(textures.every(texture => texture.image.width === 0), 'and freed again once uploaded');
 });
 
 test('a face with a normal map keeps no bump map of the same heights', () => {
