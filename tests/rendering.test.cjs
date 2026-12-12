@@ -56,6 +56,51 @@ test('a die draws one group per material and keeps one face per triangle', () =>
   }
 });
 
+test('a face canvas is freed once its texture is on the GPU', () => {
+  const factory = new DiceFactory({ baseScale: 100 });
+  factory.applyColorSet({
+    id: 'release-test', foreground: '#f4d899', background: '#48364e', outline: '#181220',
+    texture: { name: 'none', material: 'plastic' },
+  });
+  const mesh = factory.create('d20');
+  const material = mesh.material[dieFaces(mesh.geometry)[0].materialIndex];
+  for (const texture of [material.map, material.bumpMap].filter(Boolean)) {
+    assert.ok(texture.image.width > 0, 'drawn before it is uploaded');
+    texture.onUpdate(texture); // what the renderer calls right after the upload
+    assert.equal(texture.image.width, 0);
+    assert.equal(texture.image.height, 0);
+    assert.equal(texture.onUpdate, null, 'only once');
+  }
+});
+
+test('a face with a normal map keeps no bump map of the same heights', () => {
+  const createElement = globalThis.document.createElement;
+  globalThis.document.createElement = () => {
+    const canvas = createElement();
+    const context = canvas.getContext();
+    Object.assign(context, {
+      getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData() {},
+    });
+    canvas.getContext = () => context;
+    return canvas;
+  };
+  try {
+    const factory = new DiceFactory({ baseScale: 100 });
+    factory.applyColorSet({
+      id: 'normal-test', foreground: '#f4d899', background: '#48364e', outline: '#181220',
+      texture: { name: 'none', material: 'plastic' },
+    });
+    factory.create('d20');
+    const cached = Object.values(factory.materials_cache).filter(entry => entry.normal);
+    assert.ok(cached.length > 0, 'faces got normal maps');
+    for (const entry of cached) assert.equal(entry.bump, null);
+  } finally {
+    globalThis.document.createElement = createElement;
+  }
+});
+
 const makeBox = (options) => {
   const box = new DiceBox('#dice', options);
   box.renderer = { setSize() {}, render() {}, shadowMap: {} };

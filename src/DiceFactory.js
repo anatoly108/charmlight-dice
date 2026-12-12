@@ -50,6 +50,24 @@ const NORMAL_STRENGTH = 1.8
 // Glow masks only carry soft lettering, so they can be small.
 const GLOW_SIZE = 256
 
+// A face texture is drawn on a canvas, but once it is on the GPU the canvas is
+// dead weight: a die style keeps dozens of 256px canvases, and iOS gives a
+// page little canvas memory (going over gets the page killed and reloaded).
+// So the canvas is shrunk to nothing, which frees it, as soon as the texture
+// is uploaded. A texture is uploaded once; nothing redraws a face canvas.
+function releaseAfterUpload(texture) {
+	if (!texture) return texture;
+	texture.onUpdate = () => {
+		texture.onUpdate = null;
+		const image = texture.image;
+		if (image && typeof image.width === 'number' && 'getContext' in image) {
+			image.width = 0;
+			image.height = 0;
+		}
+	};
+	return texture;
+}
+
 // Sends every drawing call and style to several canvases at once.
 function fanOut(...contexts) {
 	return new Proxy(contexts[0], {
@@ -761,15 +779,15 @@ class DiceFactory {
 			// context.fillText(index, hw, hh);
 		}
 
-		var compositetexture = new THREE.CanvasTexture(canvas);
+		var compositetexture = releaseAfterUpload(new THREE.CanvasTexture(canvas));
 		compositetexture.colorSpace = THREE.SRGBColorSpace;
-		var bumpMap, normalMap = null, glowMap = null;
+		var bumpMap = null, normalMap = null, glowMap = null;
 		if (!isTexture) {
-			bumpMap = new THREE.CanvasTexture(canvasBump);
-			if (this.normalMaps) normalMap = makeNormalMap(canvasBump);
-			glowMap = makeGlowMap(canvasGlow);
-		} else {
-			bumpMap = null;
+			// A normal map replaces the bump map made from the same heights, so the
+			// bump map is only kept where no normal map can be made.
+			if (this.normalMaps) normalMap = releaseAfterUpload(makeNormalMap(canvasBump));
+			if (!normalMap) bumpMap = releaseAfterUpload(new THREE.CanvasTexture(canvasBump));
+			glowMap = releaseAfterUpload(makeGlowMap(canvasGlow));
 		}
 		const textures = {composite:compositetexture,bump:bumpMap,normal:normalMap,glow:glowMap};
 
