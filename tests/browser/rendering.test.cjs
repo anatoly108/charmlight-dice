@@ -223,6 +223,12 @@ test('instant resting dice accept in-place light sweeps and subsequent add() rol
       for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 200) visible++;
 
       const initialLights = [...box.lights];
+      // Placed dice for the shadow measure: thrown ones can land by an edge,
+      // where the canvas cuts their shadow off and skews it.
+      box.place([
+        { type: 'd20', x: -0.4, y: 0, value: 1 }, { type: 'd20', x: 0, y: 0, value: 7 },
+        { type: 'd20', x: 0.4, y: 0, value: 13 },
+      ]);
       const shadowOffset = azimuth => {
         box.setLightDirection({ azimuth, elevation: 35 });
         box.desk.visible = true;
@@ -339,6 +345,58 @@ test('setLightPosition casts radial outward shadows from a local 3D light betwee
     assert.equal(result.reusedSpotLights, true, 'setLightPosition must reuse SpotLight objects');
     assert.ok(result.leftOffset < -0.002, `center light must cast left die shadow outward left: ${result.leftOffset}`);
     assert.ok(result.rightOffset > 0.002, `center light must cast right die shadow outward right: ${result.rightOffset}`);
+    assert.equal(result.glError, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('dice keep their faces when the browser restores a lost graphics context', { timeout: 90_000 }, async () => {
+  const page = await browser.newPage({ viewport: { width: 900, height: 600 }, deviceScaleFactor: 1 });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => { if (/INVALID|error/i.test(message.text())) errors.push(message.text()); });
+  try {
+    await page.goto(`${origin}/tests/browser/index.html?material=plastic`);
+    await page.evaluate(() => window.ready);
+    const result = await page.evaluate(async () => {
+      box.place([{ type: 'd20', x: 0, y: 0, value: 20 }]);
+      const gl = box.renderer.getContext();
+      const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
+      // The mean colour of the die: black faces would drag it down.
+      const look = () => {
+        box.renderer.render(box.scene, box.camera);
+        gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        let n = 0, r = 0, g = 0, b = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 3] < 250) continue;
+          n++; r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2];
+        }
+        return { n, r: r / n, g: g / n, b: b / n };
+      };
+      const before = look();
+      const die = box.diceList[0];
+      const face = die.material[die.geometry.groups[0].materialIndex].map; // a face that is drawn
+      const freed = face.image.width === 0;
+      const lose = gl.getExtension('WEBGL_lose_context');
+      const canvas = box.renderer.domElement;
+      await new Promise(resolve => { canvas.addEventListener('webglcontextlost', resolve, { once: true }); lose.loseContext(); });
+      // A restore asked for in the same breath as the loss is ignored.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await new Promise(resolve => { canvas.addEventListener('webglcontextrestored', resolve, { once: true }); lose.restoreContext(); });
+      // Drawn again and uploaded by the restore itself, so already freed again.
+      const freedAgain = face.image.width === 0;
+      const after = look();
+      return { before, after, freed, freedAgain, glError: gl.getError() };
+    });
+    assert.equal(result.freed, true, 'the face canvas is freed once uploaded');
+    assert.equal(result.freedAgain, true, 'a restored context draws the face again, uploads it, and frees it again');
+    assert.ok(result.after.n > 1000, 'the die is drawn after the restore');
+    for (const channel of ['r', 'g', 'b']) {
+      assert.ok(Math.abs(result.after[channel] - result.before[channel]) < 6,
+        `the die looks the same after the restore: ${JSON.stringify(result)}`);
+    }
     assert.equal(result.glError, 0);
     assert.deepEqual(errors, []);
   } finally {

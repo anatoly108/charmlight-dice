@@ -50,6 +50,32 @@ const NORMAL_STRENGTH = 1.8
 // Glow masks only carry soft lettering, so they can be small.
 const GLOW_SIZE = 256
 
+// A face texture is drawn on a canvas, but once it is on the GPU the canvas is
+// dead weight: a die style keeps dozens of 256px canvases, and iOS gives a
+// page little canvas memory (going over gets the page killed and reloaded).
+// So the canvas is shrunk to nothing, which frees it, as soon as the texture
+// is uploaded. Should the browser lose the graphics context and restore it,
+// three.js uploads every texture again: the factory then draws the freed
+// canvases again first (see restoreTextures).
+function freeCanvas(image) {
+	if (image && typeof image.width === 'number' && 'getContext' in image) {
+		image.width = 0;
+		image.height = 0;
+	}
+}
+
+function releaseAfterUpload(texture) {
+	if (!texture) return texture;
+	texture.onUpdate = () => {
+		texture.onUpdate = null;
+		freeCanvas(texture.image);
+	};
+	return texture;
+}
+
+// The maps of a die face that are drawn on canvases.
+const FACE_MAPS = ['composite', 'bump', 'normal', 'glow'];
+
 // Sends every drawing call and style to several canvases at once.
 function fanOut(...contexts) {
 	return new Proxy(contexts[0], {
@@ -274,6 +300,36 @@ class DiceFactory {
 				material.anisotropyRotation = THREE.MathUtils.degToRad(number('anisotropy_angle', 0));
 			}
 			this.applyEnvironment(material);
+		}
+	}
+
+	// After the browser restores a lost graphics context, three.js uploads every
+	// texture again from its image, but the face canvases were freed once
+	// uploaded. So each face is drawn again here, before the first restored
+	// frame, and its maps are uploaded and freed straight away, one face at a
+	// time: drawing them all first would bring back, all at once, the canvas
+	// memory that freeing them saves. Takes the textures to look through: those
+	// the factory keeps and those on the dice (some dice skip the cache).
+	restoreTextures(textures, renderer) {
+		const faces = new Map(); // how a face is drawn → its freed maps
+		for (const texture of new Set(textures)) {
+			const face = texture?.userData?.face;
+			if (!face || texture.image?.width !== 0) continue;
+			if (!faces.has(face.redraw)) faces.set(face.redraw, []);
+			faces.get(face.redraw).push(texture);
+		}
+		for (const [redraw, freed] of faces) {
+			const fresh = redraw();
+			for (const texture of freed) {
+				const drawn = fresh[texture.userData.face.key];
+				if (!drawn) continue;
+				texture.image = drawn.image;
+				texture.needsUpdate = true;
+				releaseAfterUpload(texture);
+				renderer.initTexture(texture); // uploads it, which frees it again
+			}
+			// Maps drawn along with them that nothing needs.
+			for (const key of FACE_MAPS) freeCanvas(fresh[key]?.image);
 		}
 	}
 
@@ -761,17 +817,20 @@ class DiceFactory {
 			// context.fillText(index, hw, hh);
 		}
 
-		var compositetexture = new THREE.CanvasTexture(canvas);
+		var compositetexture = releaseAfterUpload(new THREE.CanvasTexture(canvas));
 		compositetexture.colorSpace = THREE.SRGBColorSpace;
-		var bumpMap, normalMap = null, glowMap = null;
+		var bumpMap = null, normalMap = null, glowMap = null;
 		if (!isTexture) {
-			bumpMap = new THREE.CanvasTexture(canvasBump);
-			if (this.normalMaps) normalMap = makeNormalMap(canvasBump);
-			glowMap = makeGlowMap(canvasGlow);
-		} else {
-			bumpMap = null;
+			// A normal map replaces the bump map made from the same heights, so the
+			// bump map is only kept where no normal map can be made.
+			if (this.normalMaps) normalMap = releaseAfterUpload(makeNormalMap(canvasBump));
+			if (!normalMap) bumpMap = releaseAfterUpload(new THREE.CanvasTexture(canvasBump));
+			glowMap = releaseAfterUpload(makeGlowMap(canvasGlow));
 		}
 		const textures = {composite:compositetexture,bump:bumpMap,normal:normalMap,glow:glowMap};
+		// How to draw these maps again, should their freed canvases be needed.
+		const redraw = () => this.createTextMaterial(diceobj, labels, index, size, margin, texture, forecolor, outlinecolor, backcolor, false);
+		for (const key of FACE_MAPS) if (textures[key]) textures[key].userData.face = { redraw, key };
 
 		if (allowcache) {
 			// cache new texture
